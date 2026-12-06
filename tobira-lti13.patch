@@ -1,0 +1,4843 @@
+diff --git a/backend/src/auth/config.rs b/backend/src/auth/config.rs
+index 131259dd..f667652f 100644
+--- a/backend/src/auth/config.rs
++++ b/backend/src/auth/config.rs
+@@ -65,10 +65,16 @@ pub(crate) struct AuthConfig {
+ 
+     #[config(nested)]
+     pub(crate) roles: RoleConfig,
++
++    /// LTI 1.3 tool provider (Moodle, Canvas, ILIAS, ...). See documentation.
++    #[config(nested)]
++    pub(crate) lti: super::lti::LtiConfig,
+ }
+ 
+ impl AuthConfig {
+     pub(crate) fn validate(&self) -> Result<()> {
++        super::lti::validate_with_auth(&self.lti, &self.source)?;
++
+         if self.login_link.is_some() && (self.login_page.user_id_label.is_some()
+             || self.login_page.password_label.is_some()
+             || self.login_page.note.is_some())
+diff --git a/backend/src/auth/lti/claims.rs b/backend/src/auth/lti/claims.rs
+new file mode 100644
+index 00000000..d0aaf462
+--- /dev/null
++++ b/backend/src/auth/lti/claims.rs
+@@ -0,0 +1,226 @@
++//! Validation of the standard claims of an LTI launch token.
++//!
++//! The checks are written as a pure function over already extracted values so
++//! that every rule can be unit tested without building JWTs.
++
++/// Values extracted from the token payload.
++#[derive(Debug, Default)]
++pub(crate) struct Claims<'a> {
++    pub(crate) iss: Option<&'a str>,
++    pub(crate) aud: Vec<&'a str>,
++    pub(crate) azp: Option<&'a str>,
++    pub(crate) exp: Option<i64>,
++    pub(crate) iat: Option<i64>,
++    pub(crate) nonce: Option<&'a str>,
++    pub(crate) sub: Option<&'a str>,
++    pub(crate) version: Option<&'a str>,
++    pub(crate) message_type: Option<&'a str>,
++    pub(crate) deployment_id: Option<&'a str>,
++}
++
++/// What the tool expects, from its own state and the platform registration.
++#[derive(Debug)]
++pub(crate) struct Expected<'a> {
++    pub(crate) issuer: &'a str,
++    pub(crate) client_id: &'a str,
++    pub(crate) nonce: &'a str,
++    /// Empty = any deployment.
++    pub(crate) deployment_ids: &'a [String],
++    pub(crate) now: i64,
++    /// Accepted clock difference in seconds.
++    pub(crate) skew: i64,
++}
++
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) enum ClaimError {
++    Issuer,
++    Audience,
++    AuthorizedParty,
++    Expired,
++    NotYetValid,
++    MissingExpiry,
++    Nonce,
++    MissingSubject,
++    Version,
++    MissingMessageType,
++    Deployment,
++}
++
++impl ClaimError {
++    /// A short description for the log. Not meant for end users.
++    pub(crate) fn describe(&self) -> &'static str {
++        match self {
++            ClaimError::Issuer => "'iss' does not match the registered platform",
++            ClaimError::Audience => "'aud' does not contain our client_id",
++            ClaimError::AuthorizedParty => "'azp' is not our client_id",
++            ClaimError::Expired => "token is expired",
++            ClaimError::NotYetValid => "token was issued in the future (clock skew?)",
++            ClaimError::MissingExpiry => "token has no 'exp'",
++            ClaimError::Nonce => "'nonce' does not match the login",
++            ClaimError::MissingSubject => "token has no 'sub'",
++            ClaimError::Version => "LTI version is not 1.3.0",
++            ClaimError::MissingMessageType => "token has no message_type",
++            ClaimError::Deployment => "'deployment_id' is not registered",
++        }
++    }
++}
++
++/// Checks all standard claims. The first problem found is returned.
++pub(crate) fn check(claims: &Claims<'_>, expected: &Expected<'_>) -> Result<(), ClaimError> {
++    if claims.iss != Some(expected.issuer) {
++        return Err(ClaimError::Issuer);
++    }
++
++    if !claims.aud.iter().any(|a| *a == expected.client_id) {
++        return Err(ClaimError::Audience);
++    }
++    // OIDC core 3.1.3.7: with several audiences, `azp` must be present and ours.
++    if claims.aud.len() > 1 && claims.azp.is_none() {
++        return Err(ClaimError::AuthorizedParty);
++    }
++    if claims.azp.is_some_and(|azp| azp != expected.client_id) {
++        return Err(ClaimError::AuthorizedParty);
++    }
++
++    let exp = claims.exp.ok_or(ClaimError::MissingExpiry)?;
++    if exp + expected.skew < expected.now {
++        return Err(ClaimError::Expired);
++    }
++    if claims.iat.is_some_and(|iat| iat - expected.skew > expected.now) {
++        return Err(ClaimError::NotYetValid);
++    }
++
++    // Constant-time comparison is not needed: the nonce is not a secret of the
++    // browser, it was handed to it, and a mismatch just aborts the launch.
++    if claims.nonce != Some(expected.nonce) || expected.nonce.is_empty() {
++        return Err(ClaimError::Nonce);
++    }
++
++    if claims.sub.map_or(true, str::is_empty) {
++        return Err(ClaimError::MissingSubject);
++    }
++    if claims.version != Some("1.3.0") {
++        return Err(ClaimError::Version);
++    }
++    if claims.message_type.map_or(true, str::is_empty) {
++        return Err(ClaimError::MissingMessageType);
++    }
++
++    let deployment = claims.deployment_id.filter(|d| !d.is_empty()).ok_or(ClaimError::Deployment)?;
++    if !expected.deployment_ids.is_empty() && !expected.deployment_ids.iter().any(|d| d == deployment) {
++        return Err(ClaimError::Deployment);
++    }
++
++    Ok(())
++}
++
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const NOW: i64 = 1_800_000_000;
++
++    fn good() -> Claims<'static> {
++        Claims {
++            iss: Some("https://moodle.example.org"),
++            aud: vec!["client-1"],
++            azp: None,
++            exp: Some(NOW + 60),
++            iat: Some(NOW - 1),
++            nonce: Some("n-123"),
++            sub: Some("42"),
++            version: Some("1.3.0"),
++            message_type: Some("LtiResourceLinkRequest"),
++            deployment_id: Some("7"),
++        }
++    }
++
++    fn expected(deployments: &[String]) -> Expected<'_> {
++        Expected {
++            issuer: "https://moodle.example.org",
++            client_id: "client-1",
++            nonce: "n-123",
++            deployment_ids: deployments,
++            now: NOW,
++            skew: 30,
++        }
++    }
++
++    #[test]
++    fn accepts_valid() {
++        assert_eq!(check(&good(), &expected(&[])), Ok(()));
++        let deployments = ["7".to_string(), "8".to_string()];
++        assert_eq!(check(&good(), &expected(&deployments)), Ok(()));
++    }
++
++    #[test]
++    fn rejects_each_problem() {
++        let deployments = ["7".to_string()];
++        let e = expected(&deployments);
++        let mut c = good();
++        c.iss = Some("https://evil.example");
++        assert_eq!(check(&c, &e), Err(ClaimError::Issuer));
++
++        let mut c = good();
++        c.iss = None;
++        assert_eq!(check(&c, &e), Err(ClaimError::Issuer));
++
++        let mut c = good();
++        c.aud = vec!["other"];
++        assert_eq!(check(&c, &e), Err(ClaimError::Audience));
++
++        let mut c = good();
++        c.aud = vec!["client-1", "other"];
++        assert_eq!(check(&c, &e), Err(ClaimError::AuthorizedParty));
++        c.azp = Some("other");
++        assert_eq!(check(&c, &e), Err(ClaimError::AuthorizedParty));
++        c.azp = Some("client-1");
++        assert_eq!(check(&c, &e), Ok(()));
++
++        let mut c = good();
++        c.exp = Some(NOW - 31);
++        assert_eq!(check(&c, &e), Err(ClaimError::Expired));
++        c.exp = Some(NOW - 29);
++        assert_eq!(check(&c, &e), Ok(()));
++        c.exp = None;
++        assert_eq!(check(&c, &e), Err(ClaimError::MissingExpiry));
++
++        let mut c = good();
++        c.iat = Some(NOW + 31);
++        assert_eq!(check(&c, &e), Err(ClaimError::NotYetValid));
++
++        let mut c = good();
++        c.nonce = Some("replayed");
++        assert_eq!(check(&c, &e), Err(ClaimError::Nonce));
++        c.nonce = None;
++        assert_eq!(check(&c, &e), Err(ClaimError::Nonce));
++
++        let mut c = good();
++        c.sub = Some("");
++        assert_eq!(check(&c, &e), Err(ClaimError::MissingSubject));
++
++        let mut c = good();
++        c.version = Some("1.1.0");
++        assert_eq!(check(&c, &e), Err(ClaimError::Version));
++
++        let mut c = good();
++        c.message_type = None;
++        assert_eq!(check(&c, &e), Err(ClaimError::MissingMessageType));
++
++        let mut c = good();
++        c.deployment_id = Some("99");
++        assert_eq!(check(&c, &e), Err(ClaimError::Deployment));
++        c.deployment_id = None;
++        assert_eq!(check(&c, &expected(&[])), Err(ClaimError::Deployment));
++    }
++
++    #[test]
++    fn empty_expected_nonce_never_matches() {
++        let mut e = expected(&[]);
++        e.nonce = "";
++        let mut c = good();
++        c.nonce = Some("");
++        assert_eq!(check(&c, &e), Err(ClaimError::Nonce));
++    }
++}
+diff --git a/backend/src/auth/lti/config.rs b/backend/src/auth/lti/config.rs
+new file mode 100644
+index 00000000..28823669
+--- /dev/null
++++ b/backend/src/auth/lti/config.rs
+@@ -0,0 +1,301 @@
++//! Configuration of the LTI 1.3 integration (`[auth.lti]`).
++
++use std::{path::PathBuf, time::Duration};
++
++use secrecy::SecretString;
++use serde::Deserialize;
++
++use crate::{prelude::*, util::HttpUrl};
++
++
++/// Which launch claim carries the username.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
++#[serde(rename_all = "kebab-case")]
++pub(crate) enum UsernameSource {
++    /// The `preferred_username` claim (works with Canvas, Blackboard, ...).
++    PreferredUsername,
++    /// A custom parameter (see `username_custom_param`); the way to go for Moodle.
++    Custom,
++    /// The `email` claim.
++    Email,
++    /// The `sub` claim, an opaque platform-internal ID.
++    Sub,
++}
++
++/// How a verified launch is turned into a Tobira user.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
++#[serde(rename_all = "kebab-case")]
++pub(crate) enum UserMapping {
++    /// Look the user up in Opencast (like a normal login). The user has to
++    /// exist there; roles come from Opencast plus the LTI roles.
++    Opencast,
++    /// Do not talk to Opencast. The user is built from the launch alone and
++    /// only has the roles derived from the LTI roles.
++    Lti,
++}
++
++/// How dynamic registration is protected.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
++#[serde(rename_all = "kebab-case")]
++pub(crate) enum RegistrationMode {
++    /// `/~lti/register` is disabled.
++    Off,
++    /// Registration requires the shared `token` as query parameter.
++    Token,
++}
++
++/// How content is opened by default after Deep Linking.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
++#[serde(rename_all = "kebab-case")]
++pub(crate) enum Presentation {
++    Window,
++    Iframe,
++}
++
++/// LTI 1.3 tool configuration.
++#[derive(Debug, Clone, confique::Config)]
++#[config(validate = Self::validate)]
++pub(crate) struct LtiConfig {
++    /// Whether Tobira acts as an LTI 1.3 tool. Requires `auth.source = "tobira-session"`.
++    #[config(default = false)]
++    pub(crate) enabled: bool,
++
++    /// The public URL of this Tobira, e.g. `https://video.example.org`. It is used to
++    /// build the absolute URLs that platforms need (launch, login, keyset)
++    /// and to check redirect targets. Required if LTI is enabled.
++    pub(crate) public_url: Option<HttpUrl>,
++
++    /// Path to the PEM file with the RSA private key (PKCS#8 or PKCS#1) used to
++    /// sign messages to platforms. It must stay the same across restarts and
++    /// for all Tobira instances, otherwise platforms cannot verify our
++    /// messages. Without it, a new key is generated at every start (fine for
++    /// testing, not for production).
++    ///
++    /// Generate one with: `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048`.
++    pub(crate) tool_key: Option<PathBuf>,
++
++    /// The name platforms show for this tool.
++    #[config(default = "Tobira")]
++    pub(crate) tool_name: String,
++
++    /// A short description platforms may show next to the tool.
++    #[config(default = "Video portal: pick and watch videos, series and playlists.")]
++    pub(crate) tool_description: String,
++
++    /// Platforms that are configured by hand. Platforms that register
++    /// themselves via dynamic registration are stored in the database.
++    #[config(default = [])]
++    pub(crate) platforms: Vec<PlatformConfig>,
++
++    /// How users are created from launches. `lti` builds the user from the
++    /// launch alone (works everywhere, no Opencast involved). `opencast` looks
++    /// the user up in Opencast (acting as that user with the sync credentials)
++    /// and merges the Opencast roles with the LTI roles.
++    #[config(default = "lti")]
++    pub(crate) user_mapping: UserMapping,
++
++    /// Which claim carries the username. Can be overridden per platform.
++    /// Moodle does not send `preferred_username`; use `custom` (default) there
++    /// and add the custom parameter `username=$User.username` to the tool
++    /// (dynamic registration does that for you).
++    #[config(default = "custom")]
++    pub(crate) username_source: UsernameSource,
++
++    /// Name of the custom parameter used if `username_source = "custom"`.
++    #[config(default = "username")]
++    pub(crate) username_custom_param: String,
++
++    /// If `true` (default), a launch is only accepted if the browser sends back
++    /// the cookie that was set when the login started. This protects against
++    /// login CSRF. Turn it off only if you cannot make it work with your platform.
++    #[config(default = true)]
++    pub(crate) require_state_cookie: bool,
++
++    /// If `true` (default) and a launch happens inside an iframe, the user gets
++    /// a button to continue in a new tab, because the session cookie cannot be
++    /// stored inside a cross-site iframe.
++    #[config(default = true)]
++    pub(crate) iframe_handoff: bool,
++
++    /// Role mapping.
++    #[config(nested)]
++    pub(crate) roles: LtiRoleConfig,
++
++    /// Names and Role Provisioning Services (course rosters).
++    #[config(nested)]
++    pub(crate) nrps: LtiNrpsConfig,
++
++    /// Deep Linking (picking content in the LMS).
++    #[config(nested)]
++    pub(crate) deep_linking: LtiDeepLinkingConfig,
++
++    /// Dynamic registration.
++    #[config(nested)]
++    pub(crate) dynamic_registration: LtiRegistrationConfig,
++}
++
++/// A manually configured platform (LMS).
++#[derive(Debug, Clone, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(crate) struct PlatformConfig {
++    /// The platform's issuer ("Platform ID" in Moodle), compared verbatim with `iss`.
++    pub(crate) issuer: String,
++    pub(crate) client_id: String,
++    /// The deployment ID. Use `deployment_ids` if there are several. If neither
++    /// is set, any deployment of this client is accepted.
++    pub(crate) deployment_id: Option<String>,
++    #[serde(default)]
++    pub(crate) deployment_ids: Vec<String>,
++    /// "Authentication request URL" (Moodle) / "OIDC Auth endpoint" (Canvas).
++    pub(crate) auth_login_url: String,
++    /// "Public keyset URL".
++    pub(crate) keyset_url: String,
++    /// "Access token URL". Needed for NRPS.
++    pub(crate) token_url: Option<String>,
++    /// Overrides `auth.lti.username_source` for this platform.
++    pub(crate) username_source: Option<UsernameSource>,
++    /// Shown in logs.
++    pub(crate) name: Option<String>,
++}
++
++impl PlatformConfig {
++    pub(crate) fn all_deployment_ids(&self) -> Vec<String> {
++        self.deployment_id.iter().chain(self.deployment_ids.iter()).cloned().collect()
++    }
++}
++
++/// Role mapping.
++#[derive(Debug, Clone, confique::Config)]
++pub(crate) struct LtiRoleConfig {
++    /// Prefix of roles that are generated from LTI roles, e.g.
++    /// `ROLE_LTI_INSTRUCTOR`, `ROLE_LTI_LEARNER`.
++    #[config(default = "ROLE_LTI_")]
++    pub(crate) prefix: String,
++
++    /// Extra roles for instructors, teaching assistants and content developers.
++    #[config(default = [])]
++    pub(crate) instructor_extra: Vec<String>,
++
++    /// Extra roles for learners.
++    #[config(default = [])]
++    pub(crate) learner_extra: Vec<String>,
++
++    /// Extra roles for platform administrators.
++    #[config(default = [])]
++    pub(crate) administrator_extra: Vec<String>,
++
++    /// Also add roles scoped to the launching course, like
++    /// `ROLE_LTI_COURSE_<id>_LEARNER` and `ROLE_LTI_COURSE_<id>`. Add these to
++    /// an event's or series' ACL to give a course access.
++    #[config(default = true)]
++    pub(crate) course_roles: bool,
++}
++
++/// NRPS (course roster).
++#[derive(Debug, Clone, confique::Config)]
++pub(crate) struct LtiNrpsConfig {
++    /// Fetch the course roster when a platform offers it. Needs a platform
++    /// with `token_url` (set automatically by dynamic registration).
++    #[config(default = true)]
++    pub(crate) enabled: bool,
++
++    /// How long a fetched roster is reused before it is fetched again.
++    #[config(default = "10m", deserialize_with = crate::config::deserialize_duration)]
++    pub(crate) cache_duration: Duration,
++
++    /// Safety limit for the number of roster pages fetched per course.
++    #[config(default = 20)]
++    pub(crate) max_pages: u32,
++}
++
++/// Deep Linking.
++#[derive(Debug, Clone, confique::Config)]
++pub(crate) struct LtiDeepLinkingConfig {
++    /// Maximum number of items that can be inserted at once.
++    #[config(default = 50)]
++    pub(crate) max_items: u32,
++
++    /// Default for how inserted content opens, if the platform allows both.
++    #[config(default = "window")]
++    pub(crate) presentation: Presentation,
++
++    /// Height (px) suggested to the platform for iframe presentation.
++    #[config(default = 600)]
++    pub(crate) iframe_height: u32,
++}
++
++/// Dynamic registration.
++#[derive(Debug, Clone, confique::Config)]
++pub(crate) struct LtiRegistrationConfig {
++    /// `off` or `token`. With `token`, platforms can register by opening
++    /// `<public_url>/~lti/register?token=<token>` (in Moodle: paste this URL
++    /// as "Tool URL" under "Register a tool").
++    #[config(default = "off")]
++    pub(crate) mode: RegistrationMode,
++
++    /// Shared secret protecting `/~lti/register`. Required if `mode = "token"`.
++    pub(crate) token: Option<SecretString>,
++
++    /// Custom parameters sent to the platform during registration. If unset,
++    /// `<username_custom_param> = "$User.username"` is sent, which Moodle
++    /// needs to tell Tobira the login name. Set it to an empty table to send none.
++    pub(crate) custom_parameters: Option<std::collections::BTreeMap<String, String>>,
++}
++
++impl LtiConfig {
++    pub(crate) fn validate(&self) -> Result<()> {
++        if !self.enabled {
++            return Ok(());
++        }
++
++        let Some(public_url) = &self.public_url else {
++            bail!("'auth.lti.public_url' must be set when LTI is enabled");
++        };
++        if !super::urls::is_https_or_local(public_url.as_str()) {
++            bail!("'auth.lti.public_url' must be an https:// URL (or http://localhost for development)");
++        }
++
++        for (i, platform) in self.platforms.iter().enumerate() {
++            let n = i + 1;
++            if platform.issuer.is_empty() || platform.client_id.is_empty() {
++                bail!("'auth.lti.platforms' entry #{n}: 'issuer' and 'client_id' must not be empty");
++            }
++            for (name, url) in [("auth_login_url", &platform.auth_login_url), ("keyset_url", &platform.keyset_url)] {
++                if !super::urls::is_https_or_local(url) {
++                    bail!("'auth.lti.platforms' entry #{n}: '{name}' must be an https:// URL, but is '{url}'");
++                }
++            }
++            if let Some(url) = &platform.token_url {
++                if !super::urls::is_https_or_local(url) {
++                    bail!("'auth.lti.platforms' entry #{n}: 'token_url' must be an https:// URL");
++                }
++            }
++        }
++
++        if self.dynamic_registration.mode == RegistrationMode::Token {
++            match &self.dynamic_registration.token {
++                None => bail!("'auth.lti.dynamic_registration.mode' is 'token', but no token is set"),
++                Some(token) => {
++                    use secrecy::ExposeSecret;
++                    if token.expose_secret().len() < 16 {
++                        bail!("'auth.lti.dynamic_registration.token' must be at least 16 characters long");
++                    }
++                }
++            }
++        }
++
++        if !self.roles.prefix.starts_with("ROLE_") {
++            bail!("'auth.lti.roles.prefix' must start with 'ROLE_'");
++        }
++
++        Ok(())
++    }
++
++    /// The public URL without trailing slash.
++    pub(crate) fn base(&self) -> String {
++        self.public_url
++            .as_ref()
++            .map(|u| u.as_str().trim_end_matches('/').to_string())
++            .unwrap_or_default()
++    }
++}
+diff --git a/backend/src/auth/lti/content.rs b/backend/src/auth/lti/content.rs
+new file mode 100644
+index 00000000..d5641780
+--- /dev/null
++++ b/backend/src/auth/lti/content.rs
+@@ -0,0 +1,218 @@
++//! Mapping between Tobira content and the identifiers used in LTI links.
++//!
++//! A link created through Deep Linking carries a selector like
++//! `series:3f1c9c0a-...` (kind and Opencast ID). On launch, the selector is
++//! turned back into a Tobira path.
++
++/// Content kinds that can be linked.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum ContentKind {
++    Video,
++    Series,
++    Playlist,
++}
++
++impl ContentKind {
++    pub(crate) fn key(self) -> &'static str {
++        match self {
++            ContentKind::Video => "video",
++            ContentKind::Series => "series",
++            ContentKind::Playlist => "playlist",
++        }
++    }
++
++    pub(crate) fn parse(s: &str) -> Option<Self> {
++        match s {
++            "video" | "event" => Some(ContentKind::Video),
++            "series" => Some(ContentKind::Series),
++            "playlist" => Some(ContentKind::Playlist),
++            _ => None,
++        }
++    }
++
++    /// The Tobira route that accepts an Opencast ID (`/!v/:<id>`).
++    fn route(self) -> &'static str {
++        match self {
++            ContentKind::Video => "/!v/:",
++            ContentKind::Series => "/!s/:",
++            ContentKind::Playlist => "/!p/:",
++        }
++    }
++}
++
++/// Opencast IDs are UUIDs, but some installations use other identifiers.
++/// Accept a conservative character set so the ID can be put into a URL path
++/// and into a database query without any escaping concerns.
++pub(crate) fn is_valid_oc_id(id: &str) -> bool {
++    !id.is_empty()
++        && id.len() <= 100
++        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
++}
++
++/// Parses `kind:id`.
++pub(crate) fn parse_selector(selector: &str) -> Option<(ContentKind, String)> {
++    let (kind, id) = selector.split_once(':')?;
++    let kind = ContentKind::parse(kind)?;
++    is_valid_oc_id(id).then(|| (kind, id.to_string()))
++}
++
++pub(crate) fn selector(kind: ContentKind, id: &str) -> String {
++    format!("{}:{}", kind.key(), id)
++}
++
++/// The Tobira path for a selector, e.g. `/!s/:abc`.
++pub(crate) fn path_for(kind: ContentKind, id: &str) -> String {
++    format!("{}{}", kind.route(), id)
++}
++
++/// Finds out what a launch should open, from the sources an LMS can provide.
++/// Priority: the `tobira` selector, then the legacy `video`/`series`/`playlist`
++/// parameters. All values are validated; anything invalid is ignored.
++pub(crate) fn landing_path(params: &[(&str, &str)]) -> Option<String> {
++    for (name, value) in params {
++        if *name == "tobira" {
++            if let Some((kind, id)) = parse_selector(value) {
++                return Some(path_for(kind, &id));
++            }
++        }
++    }
++    for kind in [ContentKind::Video, ContentKind::Series, ContentKind::Playlist] {
++        for (name, value) in params {
++            if *name == kind.key() && is_valid_oc_id(value) {
++                return Some(path_for(kind, value));
++            }
++        }
++    }
++    None
++}
++
++/// Formats a duration in milliseconds as `m:ss` or `h:mm:ss`.
++pub(crate) fn format_duration(ms: i64) -> String {
++    let total = (ms.max(0) / 1000) as u64;
++    let (h, m, s) = (total / 3600, (total / 60) % 60, total % 60);
++    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
++}
++
++/// Only plain http(s) URLs and absolute paths are used as thumbnails; anything
++/// else (`javascript:`, `data:`, control characters) is dropped.
++pub(crate) fn safe_thumbnail(url: Option<String>) -> Option<String> {
++    url.filter(|u| {
++        (u.starts_with("https://") || u.starts_with("http://") || (u.starts_with('/') && !u.starts_with("//")))
++            && !u.chars().any(|c| c.is_control() || c == '\\' || c == '\'' || c == '"')
++    })
++}
++
++/// What a platform lets us return in a Deep Linking response.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum ItemType {
++    /// A launchable link (`ltiResourceLink`): creates a gradable/placeable activity.
++    ResourceLink,
++    /// A plain hyperlink (`link`).
++    Link,
++}
++
++pub(crate) fn choose_item_type(accept_types: &[String]) -> Option<ItemType> {
++    if accept_types.is_empty() || accept_types.iter().any(|t| t == "ltiResourceLink") {
++        // An empty list is not allowed by the spec, but being lenient here is harmless.
++        return Some(ItemType::ResourceLink);
++    }
++    accept_types.iter().any(|t| t == "link").then_some(ItemType::Link)
++}
++
++/// `document_targets` the platform accepts, chosen against our preference.
++/// Returns `"window"` or `"iframe"`. Defaults to `"window"` if the platform
++/// does not say.
++pub(crate) fn choose_presentation(accepted: &[String], prefer_iframe: bool) -> &'static str {
++    let has = |t: &str| accepted.iter().any(|a| a == t);
++    if accepted.is_empty() {
++        return "window";
++    }
++    match (prefer_iframe, has("iframe"), has("window")) {
++        (true, true, _) => "iframe",
++        (_, _, true) => "window",
++        (_, true, false) => "iframe",
++        _ => "window",
++    }
++}
++
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const UUID: &str = "0b3f6c1e-7a4d-4c2e-9d11-5f2f6c0a77aa";
++
++    #[test]
++    fn selectors_roundtrip() {
++        for kind in [ContentKind::Video, ContentKind::Series, ContentKind::Playlist] {
++            let sel = selector(kind, UUID);
++            assert_eq!(parse_selector(&sel), Some((kind, UUID.to_string())));
++        }
++    }
++
++    #[test]
++    fn selector_rejects_bad_input() {
++        assert_eq!(parse_selector("nope:abc"), None);
++        assert_eq!(parse_selector("video:"), None);
++        assert_eq!(parse_selector("video"), None);
++        assert_eq!(parse_selector("video:a/b"), None);
++        assert_eq!(parse_selector("video:a b"), None);
++        assert_eq!(parse_selector("video:../../x"), None);
++        assert_eq!(parse_selector("series:a;drop table"), None);
++        assert_eq!(parse_selector(&format!("video:{}", "a".repeat(101))), None);
++    }
++
++    #[test]
++    fn paths() {
++        assert_eq!(path_for(ContentKind::Video, UUID), format!("/!v/:{UUID}"));
++        assert_eq!(path_for(ContentKind::Series, "x"), "/!s/:x");
++        assert_eq!(path_for(ContentKind::Playlist, "x"), "/!p/:x");
++    }
++
++    #[test]
++    fn landing_priority() {
++        assert_eq!(landing_path(&[]), None);
++        assert_eq!(
++            landing_path(&[("series", UUID), ("tobira", "video:abc")]),
++            Some("/!v/:abc".into()),
++        );
++        assert_eq!(landing_path(&[("series", UUID)]), Some(format!("/!s/:{UUID}")));
++        assert_eq!(landing_path(&[("series", "../x")]), None);
++        assert_eq!(landing_path(&[("tobira", "bogus")]), None);
++        assert_eq!(landing_path(&[("tobira", "bogus"), ("playlist", "p1")]), Some("/!p/:p1".into()));
++    }
++
++    #[test]
++    fn durations_and_thumbnails() {
++        assert_eq!(format_duration(0), "0:00");
++        assert_eq!(format_duration(52_030), "0:52");
++        assert_eq!(format_duration(3_123_000), "52:03");
++        assert_eq!(format_duration(5_294_000), "1:28:14");
++        assert_eq!(format_duration(-5), "0:00");
++        assert_eq!(safe_thumbnail(Some("https://oc.example/t.jpg".into())).as_deref(), Some("https://oc.example/t.jpg"));
++        assert_eq!(safe_thumbnail(Some("/~assets/x.png".into())).as_deref(), Some("/~assets/x.png"));
++        assert_eq!(safe_thumbnail(Some("javascript:alert(1)".into())), None);
++        assert_eq!(safe_thumbnail(Some("//evil.example/x".into())), None);
++        assert_eq!(safe_thumbnail(Some("https://a/b'c".into())), None);
++        assert_eq!(safe_thumbnail(None), None);
++    }
++
++    #[test]
++    fn item_types() {
++        let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
++        assert_eq!(choose_item_type(&s(&["ltiResourceLink", "html"])), Some(ItemType::ResourceLink));
++        assert_eq!(choose_item_type(&s(&["link"])), Some(ItemType::Link));
++        assert_eq!(choose_item_type(&s(&["html", "image"])), None);
++        assert_eq!(choose_item_type(&[]), Some(ItemType::ResourceLink));
++    }
++
++    #[test]
++    fn presentation() {
++        let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
++        assert_eq!(choose_presentation(&s(&["iframe", "window"]), false), "window");
++        assert_eq!(choose_presentation(&s(&["iframe", "window"]), true), "iframe");
++        assert_eq!(choose_presentation(&s(&["iframe"]), false), "iframe");
++        assert_eq!(choose_presentation(&s(&["window"]), true), "window");
++        assert_eq!(choose_presentation(&[], true), "window");
++    }
++}
+diff --git a/backend/src/auth/lti/deeplink.rs b/backend/src/auth/lti/deeplink.rs
+new file mode 100644
+index 00000000..8228a411
+--- /dev/null
++++ b/backend/src/auth/lti/deeplink.rs
+@@ -0,0 +1,360 @@
++//! Deep Linking 2.0: teachers pick videos, series or playlists in Tobira and
++//! the LMS turns them into activities.
++//!
++//! Flow:
++//! 1. The LMS sends an `LtiDeepLinkingRequest` launch. We keep what we need
++//!    for the answer (return URL, `data`, accepted types) in a signed *ticket*
++//!    and render the picker. The ticket is signed with the tool key, so no
++//!    server state is needed and the picker works inside an iframe without
++//!    cookies.
++//! 2. The picker searches Tobira's content (only what the teacher may see) and
++//!    posts selections back to `/~lti/deeplink`.
++//! 3. We answer with a signed `LtiDeepLinkingResponse`, auto-submitted to the
++//!    platform's return URL.
++
++use hyper::{body::Incoming, Request, StatusCode};
++use serde_json::{json, Value};
++
++use crate::{http::Context, http::Response, prelude::*};
++use super::{
++    content::{self, ContentKind, ItemType},
++    lang_of, html_response, params_multi, claim, random_token, unix_now,
++    pages::{self, Item, Kind, Lang, SelectView},
++    platform::Platform,
++    roles, urls, Lti, LtiError,
++};
++
++const SETTINGS: &str = "https://purl.imsglobal.org/spec/lti-dl/claim/deep_linking_settings";
++const TICKET_TTL: i64 = 60 * 60;
++
++fn kind_to_content(k: Kind) -> ContentKind {
++    match k {
++        Kind::Video => ContentKind::Video,
++        Kind::Series => ContentKind::Series,
++        Kind::Playlist => ContentKind::Playlist,
++    }
++}
++
++/// Entry from the launch: creates the ticket and shows the picker.
++pub(super) async fn start(
++    ctx: &Context,
++    lti: &Lti,
++    platform: Platform,
++    payload: Value,
++    lang: Lang,
++) -> Result<Response, LtiError> {
++    let cfg = &ctx.config.auth.lti;
++    let settings = payload.get(SETTINGS)
++        .ok_or_else(|| LtiError::Rejected("deep linking request without settings".into()))?;
++    let return_url = settings.get("deep_link_return_url").and_then(|v| v.as_str())
++        .filter(|u| urls::is_https_or_local(u))
++        .ok_or_else(|| LtiError::Rejected("missing or insecure deep_link_return_url".into()))?;
++
++    let strings = |name: &str| -> Vec<String> {
++        settings.get(name).and_then(|v| v.as_array())
++            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
++            .unwrap_or_default()
++    };
++    let accept_types = strings("accept_types");
++    if content::choose_item_type(&accept_types).is_none() {
++        return Err(LtiError::Rejected("platform accepts neither ltiResourceLink nor link".into()));
++    }
++
++    // Who is selecting: the same user mapping as for normal launches, because
++    // search results depend on their roles.
++    let lu = super::launch_user(&payload, &platform, cfg)?;
++    let user = super::build_user(ctx, &lu).await?;
++    if !roles::any_teaching(&lu.lti_roles) && !user.roles.iter().any(|r| r.ends_with("ADMINISTRATOR")) {
++        return Err(LtiError::Rejected("deep linking requested by someone who is not teaching staff".into()));
++    }
++    super::remember_context(ctx, &platform, &payload).await;
++
++    let accept_multiple = settings.get("accept_multiple").and_then(|v| v.as_bool()).unwrap_or(true);
++    let ticket = lti.key.sign(&json!({
++        "typ": "dl",
++        "exp": unix_now() + TICKET_TTL,
++        "jti": random_token(12),
++        "iss": platform.issuer,
++        "client": platform.client_id,
++        "deployment": claim(&payload, "deployment_id"),
++        "return": return_url,
++        "data": settings.get("data"),
++        "accept_types": accept_types,
++        "targets": strings("accept_presentation_document_targets"),
++        "multiple": accept_multiple,
++        "title": settings.get("title"),
++        "user": user.username,
++        "name": user.display_name,
++        "roles": user.roles.iter().collect::<Vec<_>>(),
++        "context": claim(&payload, "context").and_then(|c| c.get("title")),
++        "lang": match lang { Lang::De => "de", Lang::En => "en" },
++    }))?;
++
++    render_picker(ctx, &ticket_payload(lti, &ticket).unwrap(), &ticket, "", None, &[], lang).await
++}
++
++/// Reads and validates a ticket.
++fn ticket_payload(lti: &Lti, ticket: &str) -> Option<Value> {
++    let p = lti.key.verify_own(ticket)?;
++    if p.get("typ")?.as_str()? != "dl" || p.get("exp")?.as_i64()? < unix_now() {
++        return None;
++    }
++    Some(p)
++}
++
++/// `POST /~lti/deeplink`: search, filter, or confirm.
++pub(super) async fn handle(req: Request<Incoming>, ctx: &Context, lti: &Lti) -> Result<Response, LtiError> {
++    let headers = req.headers().clone();
++    let lang = lang_of(&headers);
++    let fields = params_multi(req).await?;
++    let first = |name: &str| fields.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
++    let all = |name: &str| -> Vec<String> {
++        fields.iter().filter(|(k, _)| k == name).map(|(_, v)| v.clone()).collect()
++    };
++
++    let ticket = first("ticket").ok_or(LtiError::BadRequest("bad_request"))?;
++    let t = ticket_payload(lti, ticket).ok_or(LtiError::BadRequest("session_expired"))?;
++    let lang = match t.get("lang").and_then(|v| v.as_str()) {
++        Some("de") => Lang::De,
++        Some("en") => Lang::En,
++        _ => lang,
++    };
++
++    // Everything that was ticked, on this page or carried over from earlier ones.
++    let mut selected = all("carried");
++    selected.extend(all("sel"));
++    selected.retain(|s| content::parse_selector(s).is_some());
++    selected.sort();
++    selected.dedup();
++
++    if first("action") == Some("confirm") {
++        return submit(ctx, lti, &t, &selected, lang).await;
++    }
++
++    let query = first("q").unwrap_or("");
++    let filter = first("filter").and_then(Kind::parse);
++    render_picker(ctx, &t, ticket, query, filter, &selected, lang).await
++}
++
++async fn render_picker(
++    ctx: &Context,
++    t: &Value,
++    ticket: &str,
++    query: &str,
++    filter: Option<Kind>,
++    carried: &[String],
++    lang: Lang,
++) -> Result<Response, LtiError> {
++    let roles: Vec<String> = t.get("roles").and_then(|v| v.as_array())
++        .map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect())
++        .unwrap_or_default();
++    let items = search(ctx, &roles, query, filter, carried).await?;
++    // Items that are on screen are controlled by their checkboxes; everything
++    // else is carried over in hidden fields.
++    let shown: Vec<String> = items.iter()
++        .map(|i| format!("{}:{}", i.kind.key(), i.id))
++        .collect();
++    let carried: Vec<String> = carried.iter().filter(|c| !shown.contains(c)).cloned().collect();
++    let carried = carried.as_slice();
++
++    let action = super::urls::join(&ctx.config.auth.lti.base(), "/~lti/deeplink");
++    let user_name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
++    let context_title = t.get("context").and_then(|v| v.as_str());
++    let accept_multiple = t.get("multiple").and_then(|v| v.as_bool()).unwrap_or(true);
++    let site = ctx.config.general.site_title.default();
++
++    let page = pages::select_page(&SelectView {
++        lang,
++        action: &action,
++        ticket,
++        site_title: site,
++        user_name,
++        context_title,
++        query,
++        filter,
++        items: &items,
++        carried,
++        accept_multiple,
++    });
++    Ok(html_response(StatusCode::OK, page))
++}
++
++/// Searches content the user may read. Plain `ilike` on the title: this is a
++/// picker, not full text search, and avoids a dependency on Meili's state.
++async fn search(
++    ctx: &Context,
++    roles: &[String],
++    query: &str,
++    filter: Option<Kind>,
++    carried: &[String],
++) -> Result<Vec<Item>, LtiError> {
++    let db = ctx.db_pool.get().await?;
++    let pattern = format!("%{}%", query.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
++    let limit = 30i64;
++    let mut items: Vec<Item> = Vec::new();
++
++    if filter.map_or(true, |f| f == Kind::Series) {
++        let rows = db.query(
++            "select opencast_id, title, \
++                    (select count(*) from events e where e.series = series.id and e.state = 'ready') \
++                from series \
++                where state = 'ready' and read_roles && $1::text[] and title ilike $2 \
++                order by title limit $3",
++            &[&roles, &pattern, &limit],
++        ).await?;
++        for r in rows {
++            let id: String = r.get(0);
++            let n: i64 = r.get(2);
++            items.push(Item {
++                kind: Kind::Series,
++                checked: carried.contains(&content::selector(ContentKind::Series, &id)),
++                id,
++                title: r.get::<_, Option<String>>(1).unwrap_or_default(),
++                subtitle: format!("{n} Videos"),
++                thumbnail: None,
++                badge: None,
++            });
++        }
++    }
++
++    if filter.map_or(true, |f| f == Kind::Video) {
++        let rows = db.query(
++            "select opencast_id, title, creators, duration, thumbnail \
++                from events \
++                where state = 'ready' and read_roles && $1::text[] and title ilike $2 \
++                order by created desc limit $3",
++            &[&roles, &pattern, &limit],
++        ).await?;
++        for r in rows {
++            let id: String = r.get(0);
++            let creators: Vec<String> = r.get::<_, Option<Vec<String>>>(2).unwrap_or_default();
++            items.push(Item {
++                kind: Kind::Video,
++                checked: carried.contains(&content::selector(ContentKind::Video, &id)),
++                id,
++                title: r.get(1),
++                subtitle: creators.join(", "),
++                thumbnail: content::safe_thumbnail(r.get(4)),
++                badge: r.get::<_, Option<i64>>(3).map(content::format_duration),
++            });
++        }
++    }
++
++    if filter.map_or(true, |f| f == Kind::Playlist) {
++        let rows = db.query(
++            "select opencast_id, title from playlists \
++                where read_roles && $1::text[] and title ilike $2 \
++                order by title limit $3",
++            &[&roles, &pattern, &limit],
++        ).await?;
++        for r in rows {
++            let id: String = r.get(0);
++            items.push(Item {
++                kind: Kind::Playlist,
++                checked: carried.contains(&content::selector(ContentKind::Playlist, &id)),
++                id,
++                title: r.get(1),
++                subtitle: String::new(),
++                thumbnail: None,
++                badge: None,
++            });
++        }
++    }
++
++    Ok(items)
++}
++
++/// Builds the signed response and an auto-posting page.
++async fn submit(
++    ctx: &Context,
++    lti: &Lti,
++    t: &Value,
++    selected: &[String],
++    lang: Lang,
++) -> Result<Response, LtiError> {
++    let cfg = &ctx.config.auth.lti;
++    let roles: Vec<String> = t.get("roles").and_then(|v| v.as_array())
++        .map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect())
++        .unwrap_or_default();
++
++    let accept_types: Vec<String> = t.get("accept_types").and_then(|v| v.as_array())
++        .map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect())
++        .unwrap_or_default();
++    let item_type = content::choose_item_type(&accept_types)
++        .ok_or(LtiError::BadRequest("bad_request"))?;
++    let targets: Vec<String> = t.get("targets").and_then(|v| v.as_array())
++        .map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect())
++        .unwrap_or_default();
++    let presentation = content::choose_presentation(
++        &targets,
++        cfg.deep_linking.presentation == super::config::Presentation::Iframe,
++    );
++
++    let accept_multiple = t.get("multiple").and_then(|v| v.as_bool()).unwrap_or(true);
++    let mut selected = selected.to_vec();
++    selected.truncate(cfg.deep_linking.max_items as usize);
++    if !accept_multiple {
++        selected.truncate(1);
++    }
++
++    let base = cfg.base();
++    let db = ctx.db_pool.get().await?;
++    let mut content_items = Vec::new();
++    for sel in &selected {
++        let Some((kind, id)) = content::parse_selector(sel) else { continue };
++
++        // Look the title up again (also checks the user may read the item).
++        let (table, extra) = match kind {
++            ContentKind::Video => ("events", "state = 'ready' and "),
++            ContentKind::Series => ("series", "state = 'ready' and "),
++            ContentKind::Playlist => ("playlists", ""),
++        };
++        let sql = format!(
++            "select title from {table} where {extra}opencast_id = $1 and read_roles && $2::text[]"
++        );
++        let Some(row) = db.query_opt(&sql, &[&id, &roles]).await? else { continue };
++        let title: Option<String> = row.get(0);
++        let title = title.unwrap_or_else(|| id.clone());
++
++        let url = urls::join(&base, &content::path_for(kind, &id));
++        let mut item = match item_type {
++            // The launch always goes to the tool's base URL; what to show
++            // travels in the custom parameter (see `content::landing_path`).
++            ItemType::ResourceLink => json!({
++                "type": "ltiResourceLink",
++                "title": title,
++                "url": urls::join(&base, "/"),
++                "custom": { "tobira": content::selector(kind, &id) },
++                "window": { "targetName": format!("tobira-{}", kind.key()) },
++            }),
++            ItemType::Link => json!({ "type": "link", "title": title, "url": url }),
++        };
++        if item_type == ItemType::ResourceLink && presentation == "iframe" {
++            item["iframe"] = json!({ "height": cfg.deep_linking.iframe_height });
++            item.as_object_mut().unwrap().remove("window");
++        }
++        content_items.push(item);
++    }
++
++    let now = unix_now();
++    let mut claims = json!({
++        "iss": t.get("client"),
++        "aud": t.get("iss"),
++        "iat": now,
++        "exp": now + 300,
++        "nonce": random_token(16),
++        "https://purl.imsglobal.org/spec/lti/claim/message_type": "LtiDeepLinkingResponse",
++        "https://purl.imsglobal.org/spec/lti/claim/version": "1.3.0",
++        "https://purl.imsglobal.org/spec/lti/claim/deployment_id": t.get("deployment"),
++        "https://purl.imsglobal.org/spec/lti-dl/claim/content_items": content_items,
++    });
++    if let Some(data) = t.get("data").filter(|d| !d.is_null()) {
++        claims["https://purl.imsglobal.org/spec/lti-dl/claim/data"] = data.clone();
++    }
++    let jwt = lti.key.sign(&claims)?;
++
++    let return_url = t.get("return").and_then(|v| v.as_str())
++        .filter(|u| urls::is_https_or_local(u))
++        .ok_or(LtiError::BadRequest("bad_request"))?;
++    Ok(html_response(StatusCode::OK, pages::auto_post_page(lang, return_url, &[("JWT", &jwt)])))
++}
+diff --git a/backend/src/auth/lti/encoding.rs b/backend/src/auth/lti/encoding.rs
+new file mode 100644
+index 00000000..e657b970
+--- /dev/null
++++ b/backend/src/auth/lti/encoding.rs
+@@ -0,0 +1,332 @@
++//! Small, dependency-free helpers for base64url, DER and compact JWT parsing.
++//!
++//! These are deliberately written against `std` only. They sit at the core of
++//! the signature checks, so they have their own tests and do not depend on the
++//! API of any crate that might change between versions.
++
++const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
++
++/// Encodes bytes as base64url without padding (RFC 4648 §5, as used by JOSE).
++pub(crate) fn b64url_encode(input: &[u8]) -> String {
++    let mut out = String::with_capacity((input.len() * 4 + 2) / 3);
++    for chunk in input.chunks(3) {
++        let b0 = chunk[0] as u32;
++        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
++        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
++        let n = (b0 << 16) | (b1 << 8) | b2;
++        out.push(ALPHABET[((n >> 18) & 63) as usize] as char);
++        out.push(ALPHABET[((n >> 12) & 63) as usize] as char);
++        if chunk.len() > 1 {
++            out.push(ALPHABET[((n >> 6) & 63) as usize] as char);
++        }
++        if chunk.len() > 2 {
++            out.push(ALPHABET[(n & 63) as usize] as char);
++        }
++    }
++    out
++}
++
++/// Decodes base64url. Padding is accepted but not required; any other
++/// character outside the URL-safe alphabet makes the whole input invalid.
++pub(crate) fn b64url_decode(input: &str) -> Option<Vec<u8>> {
++    let trimmed = input.trim_end_matches('=');
++    if trimmed.len() % 4 == 1 {
++        return None;
++    }
++
++    let mut out = Vec::with_capacity(trimmed.len() * 3 / 4);
++    let mut acc: u32 = 0;
++    let mut bits = 0;
++    for c in trimmed.bytes() {
++        let v = match c {
++            b'A'..=b'Z' => c - b'A',
++            b'a'..=b'z' => c - b'a' + 26,
++            b'0'..=b'9' => c - b'0' + 52,
++            b'-' => 62,
++            b'_' => 63,
++            _ => return None,
++        };
++        acc = (acc << 6) | v as u32;
++        bits += 6;
++        if bits >= 8 {
++            bits -= 8;
++            out.push((acc >> bits) as u8);
++            acc &= (1 << bits) - 1;
++        }
++    }
++
++    // Leftover bits must be zero for a canonical encoding.
++    if acc != 0 {
++        return None;
++    }
++    Some(out)
++}
++
++/// Splits a compact JWS into its three parts (header, payload, signature),
++/// all still base64url encoded. Returns `None` unless there are exactly two
++/// dots and no part is empty.
++pub(crate) fn split_jwt(token: &str) -> Option<(&str, &str, &str)> {
++    let mut parts = token.split('.');
++    let header = parts.next()?;
++    let payload = parts.next()?;
++    let signature = parts.next()?;
++    if parts.next().is_some() || header.is_empty() || payload.is_empty() || signature.is_empty() {
++        return None;
++    }
++    Some((header, payload, signature))
++}
++
++
++// ----- DER (just enough for RSA public keys) --------------------------------
++
++fn der_len(len: usize, out: &mut Vec<u8>) {
++    if len < 0x80 {
++        out.push(len as u8);
++    } else {
++        let bytes = len.to_be_bytes();
++        let skip = bytes.iter().take_while(|&&b| b == 0).count();
++        out.push(0x80 | (bytes.len() - skip) as u8);
++        out.extend_from_slice(&bytes[skip..]);
++    }
++}
++
++fn der_unsigned_integer(value: &[u8], out: &mut Vec<u8>) {
++    let skip = value.iter().take_while(|&&b| b == 0).count();
++    let value = &value[skip..];
++    out.push(0x02);
++    if value.is_empty() {
++        out.extend_from_slice(&[1, 0]);
++        return;
++    }
++    let pad = value[0] & 0x80 != 0;
++    der_len(value.len() + pad as usize, out);
++    if pad {
++        out.push(0);
++    }
++    out.extend_from_slice(value);
++}
++
++/// Builds the DER encoding of an `RSAPublicKey` (RFC 8017, appendix A.1.1)
++/// from big-endian modulus and exponent. This is the format expected by
++/// `aws_lc_rs::signature::UnparsedPublicKey` for `RSA_PKCS1_*` verification.
++pub(crate) fn rsa_public_key_der(n: &[u8], e: &[u8]) -> Vec<u8> {
++    let mut body = Vec::with_capacity(n.len() + e.len() + 16);
++    der_unsigned_integer(n, &mut body);
++    der_unsigned_integer(e, &mut body);
++
++    let mut out = Vec::with_capacity(body.len() + 6);
++    out.push(0x30);
++    der_len(body.len(), &mut out);
++    out.extend_from_slice(&body);
++    out
++}
++
++struct Reader<'a> {
++    data: &'a [u8],
++}
++
++impl<'a> Reader<'a> {
++    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
++        if self.data.len() < n {
++            return None;
++        }
++        let (head, tail) = self.data.split_at(n);
++        self.data = tail;
++        Some(head)
++    }
++
++    fn byte(&mut self) -> Option<u8> {
++        self.take(1).map(|b| b[0])
++    }
++
++    fn length(&mut self) -> Option<usize> {
++        let first = self.byte()?;
++        if first < 0x80 {
++            return Some(first as usize);
++        }
++        let count = (first & 0x7F) as usize;
++        if count == 0 || count > 4 {
++            return None;
++        }
++        let mut len = 0usize;
++        for b in self.take(count)? {
++            len = (len << 8) | *b as usize;
++        }
++        Some(len)
++    }
++
++    fn element(&mut self, tag: u8) -> Option<&'a [u8]> {
++        if self.byte()? != tag {
++            return None;
++        }
++        let len = self.length()?;
++        self.take(len)
++    }
++}
++
++/// Parses a DER `RSAPublicKey` into big-endian `(modulus, exponent)` without
++/// leading zero bytes. Returns `None` for anything that is not exactly that
++/// structure.
++pub(crate) fn parse_rsa_public_key_der(der: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
++    let mut outer = Reader { data: der };
++    let seq = outer.element(0x30)?;
++    if !outer.data.is_empty() {
++        return None;
++    }
++
++    let mut inner = Reader { data: seq };
++    let n = inner.element(0x02)?;
++    let e = inner.element(0x02)?;
++    if !inner.data.is_empty() {
++        return None;
++    }
++
++    let strip = |v: &[u8]| -> Vec<u8> {
++        let skip = v.iter().take_while(|&&b| b == 0).count();
++        v[skip..].to_vec()
++    };
++    let (n, e) = (strip(n), strip(e));
++    if n.is_empty() || e.is_empty() {
++        return None;
++    }
++    Some((n, e))
++}
++
++/// Like [`parse_rsa_public_key_der`], but also accepts a `SubjectPublicKeyInfo`
++/// wrapper (what `openssl rsa -pubout` writes). Crypto libraries differ in which
++/// of the two they hand out, so we accept both instead of depending on that.
++pub(crate) fn rsa_public_key_from_der_any(der: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
++    if let Some(parsed) = parse_rsa_public_key_der(der) {
++        return Some(parsed);
++    }
++
++    // SEQUENCE { SEQUENCE { OID, NULL }, BIT STRING { 0x00, RSAPublicKey } }
++    let mut outer = Reader { data: der };
++    let seq = outer.element(0x30)?;
++    if !outer.data.is_empty() {
++        return None;
++    }
++    let mut inner = Reader { data: seq };
++    let _algorithm = inner.element(0x30)?;
++    let bits = inner.element(0x03)?;
++    if !inner.data.is_empty() || bits.first() != Some(&0) {
++        return None;
++    }
++    parse_rsa_public_key_der(&bits[1..])
++}
++
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn spki_is_accepted() {
++        let inner = rsa_public_key_der(&[0xC0, 0xFF, 0xEE], &[1, 0, 1]);
++        let mut bits = vec![0x03];
++        der_len(inner.len() + 1, &mut bits);
++        bits.push(0);
++        bits.extend_from_slice(&inner);
++        // rsaEncryption AlgorithmIdentifier.
++        let alg = [0x30, 0x0D, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00];
++        let mut body = alg.to_vec();
++        body.extend_from_slice(&bits);
++        let mut spki = vec![0x30];
++        der_len(body.len(), &mut spki);
++        spki.extend_from_slice(&body);
++
++        assert_eq!(rsa_public_key_from_der_any(&spki), Some((vec![0xC0, 0xFF, 0xEE], vec![1, 0, 1])));
++        assert_eq!(rsa_public_key_from_der_any(&inner), Some((vec![0xC0, 0xFF, 0xEE], vec![1, 0, 1])));
++        assert_eq!(rsa_public_key_from_der_any(&[1, 2, 3]), None);
++    }
++
++    #[test]
++    fn b64_roundtrip() {
++        for len in 0..40usize {
++            let data: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
++            let enc = b64url_encode(&data);
++            assert!(!enc.contains('=') && !enc.contains('+') && !enc.contains('/'));
++            assert_eq!(b64url_decode(&enc).unwrap(), data, "len {len}");
++        }
++    }
++
++    #[test]
++    fn b64_known_values() {
++        // RFC 4648 test vectors (unpadded).
++        assert_eq!(b64url_encode(b""), "");
++        assert_eq!(b64url_encode(b"f"), "Zg");
++        assert_eq!(b64url_encode(b"fo"), "Zm8");
++        assert_eq!(b64url_encode(b"foo"), "Zm9v");
++        assert_eq!(b64url_encode(b"foob"), "Zm9vYg");
++        assert_eq!(b64url_encode(&[0xfb, 0xff]), "-_8");
++        assert_eq!(b64url_decode("Zm9vYg==").unwrap(), b"foob");
++    }
++
++    #[test]
++    fn b64_rejects_garbage() {
++        assert!(b64url_decode("a").is_none());
++        assert!(b64url_decode("ab+c").is_none());
++        assert!(b64url_decode("ab/c").is_none());
++        assert!(b64url_decode("ab c").is_none());
++        // Non-canonical trailing bits.
++        assert!(b64url_decode("Zh").is_none());
++    }
++
++    #[test]
++    fn jwt_split() {
++        assert_eq!(split_jwt("a.b.c"), Some(("a", "b", "c")));
++        assert_eq!(split_jwt("a.b"), None);
++        assert_eq!(split_jwt("a.b.c.d"), None);
++        assert_eq!(split_jwt("a..c"), None);
++        assert_eq!(split_jwt(""), None);
++    }
++
++    #[test]
++    fn der_roundtrip() {
++        let n: Vec<u8> = (0..256).map(|i| (i * 7 + 129) as u8).collect();
++        let e = vec![0x01, 0x00, 0x01];
++        let der = rsa_public_key_der(&n, &e);
++        assert_eq!(der[0], 0x30);
++        let (n2, e2) = parse_rsa_public_key_der(&der).unwrap();
++        assert_eq!(n2, n);
++        assert_eq!(e2, e);
++    }
++
++    #[test]
++    fn der_known_vector() {
++        // n = 0xC0FFEE (high bit set -> needs padding byte), e = 65537.
++        let der = rsa_public_key_der(&[0xC0, 0xFF, 0xEE], &[1, 0, 1]);
++        assert_eq!(der, vec![
++            0x30, 0x0B,
++            0x02, 0x04, 0x00, 0xC0, 0xFF, 0xEE,
++            0x02, 0x03, 0x01, 0x00, 0x01,
++        ]);
++    }
++
++    #[test]
++    fn der_leading_zeros_are_stripped() {
++        let der = rsa_public_key_der(&[0, 0, 0x42], &[0, 3]);
++        let (n, e) = parse_rsa_public_key_der(&der).unwrap();
++        assert_eq!(n, vec![0x42]);
++        assert_eq!(e, vec![3]);
++    }
++
++    #[test]
++    fn der_rejects_trailing_and_truncated() {
++        let mut der = rsa_public_key_der(&[1, 2, 3], &[3]);
++        der.push(0);
++        assert!(parse_rsa_public_key_der(&der).is_none());
++        let der = rsa_public_key_der(&[1, 2, 3], &[3]);
++        assert!(parse_rsa_public_key_der(&der[..der.len() - 1]).is_none());
++        assert!(parse_rsa_public_key_der(&[]).is_none());
++    }
++
++    #[test]
++    fn der_long_lengths() {
++        // A 4096 bit modulus needs a two byte long-form length.
++        let n = vec![0xAB; 512];
++        let der = rsa_public_key_der(&n, &[1, 0, 1]);
++        let (n2, _) = parse_rsa_public_key_der(&der).unwrap();
++        assert_eq!(n2.len(), 512);
++    }
++}
+diff --git a/backend/src/auth/lti/keys.rs b/backend/src/auth/lti/keys.rs
+new file mode 100644
+index 00000000..02ad66c9
+--- /dev/null
++++ b/backend/src/auth/lti/keys.rs
+@@ -0,0 +1,218 @@
++//! Tool key pair: signing messages to platforms and publishing the keyset.
++//!
++//! LTI 1.3 requires tools to sign some messages (Deep Linking responses, OAuth2
++//! client assertions) with RS256 and to publish the public key as a JWKS. The
++//! same key is used to sign the short-lived "tickets" that carry state between
++//! the Deep Linking steps, so those need no server-side storage.
++
++use std::path::Path;
++
++use aws_lc_rs::{
++    digest,
++    rsa::{KeyPair, KeySize},
++    signature::{self, KeyPair as _},
++};
++use serde_json::{json, Value};
++
++use crate::prelude::*;
++use super::encoding::{b64url_decode, b64url_encode, rsa_public_key_der, rsa_public_key_from_der_any, split_jwt};
++
++
++pub(crate) struct ToolKey {
++    keypair: KeyPair,
++    /// DER encoded `RSAPublicKey`.
++    public_der: Vec<u8>,
++    kid: String,
++    jwks: String,
++    pub(crate) ephemeral: bool,
++}
++
++impl ToolKey {
++    /// Loads the key from `path`, or generates an ephemeral one if there is no path.
++    pub(crate) fn load(path: Option<&Path>) -> Result<Self> {
++        match path {
++            Some(path) => {
++                let pem = std::fs::read(path)
++                    .with_context(|| format!("failed to read LTI tool key '{}'", path.display()))?;
++                let (label, der) = pem_rfc7468::decode_vec(&pem)
++                    .map_err(|e| anyhow!("LTI tool key '{}' is not valid PEM: {e}", path.display()))?;
++                let keypair = match label {
++                    "RSA PRIVATE KEY" => KeyPair::from_der(&der),
++                    _ => KeyPair::from_pkcs8(&der),
++                }
++                .map_err(|e| anyhow!(
++                    "LTI tool key '{}' is not a usable RSA private key (need >= 2048 bits): {e}",
++                    path.display(),
++                ))?;
++                Self::from_keypair(keypair, false)
++            }
++            None => {
++                let keypair = KeyPair::generate(KeySize::Rsa2048)
++                    .map_err(|e| anyhow!("failed to generate RSA key for LTI: {e}"))?;
++                Self::from_keypair(keypair, true)
++            }
++        }
++    }
++
++    fn from_keypair(keypair: KeyPair, ephemeral: bool) -> Result<Self> {
++        let (n, e) = rsa_public_key_from_der_any(keypair.public_key().as_ref())
++            .ok_or_else(|| anyhow!("could not read the public part of the LTI tool key"))?;
++        let public_der = rsa_public_key_der(&n, &e);
++
++        let thumbprint = digest::digest(&digest::SHA256, &public_der);
++        let kid = b64url_encode(thumbprint.as_ref());
++
++        let jwks = json!({
++            "keys": [{
++                "kty": "RSA",
++                "alg": "RS256",
++                "use": "sig",
++                "kid": kid,
++                "n": b64url_encode(&n),
++                "e": b64url_encode(&e),
++            }],
++        })
++        .to_string();
++
++        Ok(Self { keypair, public_der, kid, jwks, ephemeral })
++    }
++
++    pub(crate) fn kid(&self) -> &str {
++        &self.kid
++    }
++
++    /// The JSON served at `/~lti/jwks`.
++    pub(crate) fn jwks(&self) -> &str {
++        &self.jwks
++    }
++
++    /// Signs the claims as compact JWS (RS256).
++    pub(crate) fn sign(&self, claims: &Value) -> Result<String> {
++        let header = json!({ "alg": "RS256", "typ": "JWT", "kid": self.kid });
++        let signing_input = format!(
++            "{}.{}",
++            b64url_encode(header.to_string().as_bytes()),
++            b64url_encode(claims.to_string().as_bytes()),
++        );
++
++        let mut signature = vec![0u8; self.keypair.public_modulus_len()];
++        self.keypair
++            .sign(
++                &signature::RSA_PKCS1_SHA256,
++                &aws_lc_rs::rand::SystemRandom::new(),
++                signing_input.as_bytes(),
++                &mut signature,
++            )
++            .map_err(|_| anyhow!("signing failed"))?;
++
++        Ok(format!("{signing_input}.{}", b64url_encode(&signature)))
++    }
++
++    /// Verifies a token signed by [`Self::sign`] and returns its payload. The
++    /// caller still has to check `exp` and its own claims.
++    pub(crate) fn verify_own(&self, token: &str) -> Option<Value> {
++        let (h, p, s) = split_jwt(token)?;
++        let header: Value = serde_json::from_slice(&b64url_decode(h)?).ok()?;
++        if header.get("alg")?.as_str()? != "RS256" {
++            return None;
++        }
++        let signature = b64url_decode(s)?;
++        let message = format!("{h}.{p}");
++        signature::UnparsedPublicKey::new(&signature::RSA_PKCS1_2048_8192_SHA256, &self.public_der)
++            .verify(message.as_bytes(), &signature)
++            .ok()?;
++        serde_json::from_slice(&b64url_decode(p)?).ok()
++    }
++}
++
++
++/// A public key of a platform (from its JWKS).
++#[derive(Debug, Clone)]
++pub(crate) struct PlatformKey {
++    pub(crate) kid: Option<String>,
++    der: Vec<u8>,
++}
++
++/// Extracts the usable RSA signing keys from a JWKS document. Keys of other
++/// types, encryption keys and keys with a different `alg` are skipped.
++pub(crate) fn parse_jwks(jwks: &Value) -> Vec<PlatformKey> {
++    let Some(keys) = jwks.get("keys").and_then(|k| k.as_array()) else {
++        return vec![];
++    };
++
++    keys.iter()
++        .filter_map(|key| {
++            if key.get("kty")?.as_str()? != "RSA" {
++                return None;
++            }
++            if key.get("use").and_then(|u| u.as_str()).is_some_and(|u| u != "sig") {
++                return None;
++            }
++            if key.get("alg").and_then(|a| a.as_str()).is_some_and(|a| a != "RS256") {
++                return None;
++            }
++            let n = b64url_decode(key.get("n")?.as_str()?)?;
++            let e = b64url_decode(key.get("e")?.as_str()?)?;
++            Some(PlatformKey {
++                kid: key.get("kid").and_then(|k| k.as_str()).map(String::from),
++                der: rsa_public_key_der(&n, &e),
++            })
++        })
++        .collect()
++}
++
++/// Why a platform token was rejected. Kept coarse on purpose: details are
++/// logged, the user sees a generic message.
++#[derive(Debug)]
++pub(crate) enum VerifyError {
++    Malformed,
++    UnsupportedAlgorithm,
++    /// No key with the token's `kid` is known (a refetch of the keyset may help).
++    UnknownKey,
++    BadSignature,
++}
++
++/// Verifies a platform-signed JWT (RS256 only) against the given keys and
++/// returns `(header, payload)`. Claims are not validated here.
++pub(crate) fn verify_platform_token(
++    token: &str,
++    keys: &[PlatformKey],
++) -> Result<(Value, Value), VerifyError> {
++    let (h, p, s) = split_jwt(token).ok_or(VerifyError::Malformed)?;
++    let header: Value = b64url_decode(h)
++        .and_then(|b| serde_json::from_slice(&b).ok())
++        .ok_or(VerifyError::Malformed)?;
++
++    // Only RS256. In particular, `none` and HMAC algorithms are never accepted:
++    // the latter would let anyone sign tokens with the (public) key as secret.
++    if header.get("alg").and_then(|a| a.as_str()) != Some("RS256") {
++        return Err(VerifyError::UnsupportedAlgorithm);
++    }
++
++    let signature = b64url_decode(s).ok_or(VerifyError::Malformed)?;
++    let kid = header.get("kid").and_then(|k| k.as_str());
++    let candidates: Vec<&PlatformKey> = match kid {
++        Some(kid) => keys.iter().filter(|k| k.kid.as_deref() == Some(kid)).collect(),
++        // Without a `kid`, only accept a platform that publishes exactly one key.
++        None if keys.len() == 1 => keys.iter().collect(),
++        None => vec![],
++    };
++    if candidates.is_empty() {
++        return Err(VerifyError::UnknownKey);
++    }
++
++    let message = format!("{h}.{p}");
++    let verified = candidates.iter().any(|key| {
++        signature::UnparsedPublicKey::new(&signature::RSA_PKCS1_2048_8192_SHA256, &key.der)
++            .verify(message.as_bytes(), &signature)
++            .is_ok()
++    });
++    if !verified {
++        return Err(VerifyError::BadSignature);
++    }
++
++    let payload: Value = b64url_decode(p)
++        .and_then(|b| serde_json::from_slice(&b).ok())
++        .ok_or(VerifyError::Malformed)?;
++    Ok((header, payload))
++}
+diff --git a/backend/src/auth/lti/mod.rs b/backend/src/auth/lti/mod.rs
+new file mode 100644
+index 00000000..c4025e64
+--- /dev/null
++++ b/backend/src/auth/lti/mod.rs
+@@ -0,0 +1,730 @@
++//! LTI 1.3 tool provider ("LTI Advantage").
++//!
++//! This makes Tobira usable from learning management systems such as Moodle,
++//! Canvas, ILIAS or Blackboard:
++//!
++//! - **Launch** (`/~lti/login` + `/~lti/launch`): OpenID Connect third-party
++//!   initiated login, signed `id_token`, Single Sign-On into Tobira.
++//! - **Deep Linking 2.0**: teachers pick videos, series or playlists inside
++//!   the LMS and get proper course activities (see [`deeplink`]).
++//! - **Names and Role Provisioning (NRPS)**: course rosters (see [`nrps`]).
++//! - **Dynamic Registration**: one URL pasted into the LMS sets everything up
++//!   (see [`register`]).
++//!
++//! The protocol-independent parts (encoding, claim checks, role mapping, URL
++//! safety, HTML pages) are kept free of Tobira types and have unit tests.
++
++use std::{collections::HashMap, sync::Arc};
++
++use hyper::{body::Incoming, Method, Request, StatusCode};
++use serde_json::Value;
++
++use crate::{
++    auth::{AuthSource, User, ROLE_ANONYMOUS, ROLE_USER},
++    http::{response, Context, Response},
++    prelude::*,
++    util::{download_body, ByteBody},
++};
++
++mod claims;
++pub(crate) mod config;
++mod content;
++mod deeplink;
++mod encoding;
++mod keys;
++mod nrps;
++mod pages;
++mod platform;
++mod register;
++mod roles;
++mod urls;
++
++pub(crate) use self::config::LtiConfig;
++use self::{
++    config::{UserMapping, UsernameSource},
++    keys::{ToolKey, VerifyError, verify_platform_token},
++    pages::Lang,
++    platform::Platform,
++};
++
++
++/// Name of the cookie that binds a login to the browser that started it.
++const STATE_COOKIE: &str = "tobira-lti-state";
++/// How long a login may take between redirect and launch.
++const LOGIN_TTL_SECS: i64 = 10 * 60;
++/// How long a hand-off token (iframe -> new tab) is valid.
++const HANDOFF_TTL_SECS: i64 = 2 * 60;
++
++// Claim URIs.
++const CLAIM_PREFIX: &str = "https://purl.imsglobal.org/spec/lti/claim/";
++pub(super) fn claim<'a>(payload: &'a Value, name: &str) -> Option<&'a Value> {
++    payload.get(format!("{CLAIM_PREFIX}{name}"))
++}
++
++
++/// Runtime state of the integration. Only exists if LTI is enabled.
++pub(crate) struct Lti {
++    pub(crate) key: ToolKey,
++}
++
++impl Lti {
++    pub(crate) fn new(config: &LtiConfig) -> Result<Option<Arc<Self>>> {
++        if !config.enabled {
++            return Ok(None);
++        }
++        let key = ToolKey::load(config.tool_key.as_deref())?;
++        if key.ephemeral {
++            warn!("'auth.lti.tool_key' is not set: using a random key that is lost on restart. \
++                Deep Linking and NRPS only work until the next restart. Set 'tool_key' for production!");
++        }
++        Ok(Some(Arc::new(Self { key })))
++    }
++}
++
++/// Checks the combination of LTI and the rest of the auth configuration.
++pub(crate) fn validate_with_auth(lti: &LtiConfig, source: &AuthSource) -> Result<()> {
++    if lti.enabled && !matches!(source, AuthSource::TobiraSession) {
++        bail!("'auth.lti.enabled' requires 'auth.source = \"tobira-session\"': \
++            LTI launches create Tobira sessions");
++    }
++    Ok(())
++}
++
++/// Random URL-safe token with `bytes` bytes of entropy.
++pub(super) fn random_token(bytes: usize) -> String {
++    let mut buf = vec![0u8; bytes];
++    aws_lc_rs::rand::fill(&mut buf).expect("system random number generator failed");
++    encoding::b64url_encode(&buf)
++}
++
++fn unix_now() -> i64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map_or(0, |d| d.as_secs() as i64)
++}
++
++
++// ===== Dispatch =============================================================
++
++/// Entry point for everything below `/~lti/`.
++pub(crate) async fn handle(req: Request<Incoming>, ctx: &Context, path: &str) -> Response {
++    let Some(lti) = ctx.lti.as_ref() else {
++        return response::not_found();
++    };
++
++    let method = req.method().clone();
++    let sub = path.strip_prefix("/~lti").unwrap_or("");
++    let result = match (sub, &method) {
++        ("/login", &Method::GET | &Method::POST) => login(req, ctx).await,
++        ("/launch", &Method::POST) => launch(req, ctx, lti).await,
++        ("/enter", &Method::GET) => enter(req, ctx).await,
++        ("/jwks", &Method::GET) => Ok(json_response(lti.key.jwks().to_string())),
++        ("/config", &Method::GET) => Ok(json_response(register::tool_config(ctx).to_string())),
++        ("/register", &Method::GET) => register::handle(req, ctx).await,
++        ("/deeplink", &Method::POST) => deeplink::handle(req, ctx, lti).await,
++        (_, _) => Err(LtiError::NotFound),
++    };
++
++    result.unwrap_or_else(|e| e.into_response(ctx))
++}
++
++/// Everything that can go wrong in a handler.
++#[derive(Debug)]
++enum LtiError {
++    NotFound,
++    /// The request is wrong; the message is safe to show.
++    BadRequest(&'static str),
++    /// A launch was rejected. The message goes to the log, the user sees a
++    /// generic text.
++    Rejected(String),
++    /// Our fault.
++    Internal(anyhow::Error),
++}
++
++impl From<anyhow::Error> for LtiError {
++    fn from(e: anyhow::Error) -> Self {
++        Self::Internal(e)
++    }
++}
++impl From<tokio_postgres::Error> for LtiError {
++    fn from(e: tokio_postgres::Error) -> Self {
++        Self::Internal(e.into())
++    }
++}
++impl From<deadpool::managed::PoolError<tokio_postgres::Error>> for LtiError {
++    fn from(e: deadpool::managed::PoolError<tokio_postgres::Error>) -> Self {
++        Self::Internal(e.into())
++    }
++}
++
++impl LtiError {
++    fn into_response(self, ctx: &Context) -> Response {
++        let site = ctx.config.general.site_title.default();
++        match self {
++            Self::NotFound => response::not_found(),
++            Self::BadRequest(msg) => html_response(
++                StatusCode::BAD_REQUEST,
++                pages::error_page(Lang::En, site, msg),
++            ),
++            Self::Rejected(reason) => {
++                warn!("LTI launch rejected: {reason}");
++                html_response(
++                    StatusCode::FORBIDDEN,
++                    pages::error_page(Lang::En, site, "launch_rejected"),
++                )
++            }
++            Self::Internal(e) => {
++                error!("LTI: internal error: {e:#}");
++                html_response(
++                    StatusCode::INTERNAL_SERVER_ERROR,
++                    pages::error_page(Lang::En, site, "internal"),
++                )
++            }
++        }
++    }
++}
++
++pub(super) fn json_response(body: String) -> Response {
++    Response::builder()
++        .header("content-type", "application/json")
++        .header("cache-control", "no-store")
++        .header("access-control-allow-origin", "*")
++        .body(ByteBody::from(body))
++        .unwrap()
++}
++
++/// HTML responses of this module are embedded in the LMS (iframe), so they
++/// must not be blocked by a `frame-ancestors` policy, but also must not be
++/// cached.
++pub(super) fn html_response(status: StatusCode, body: String) -> Response {
++    Response::builder()
++        .status(status)
++        .header("content-type", "text/html; charset=utf-8")
++        .header("cache-control", "no-store")
++        .header("referrer-policy", "no-referrer")
++        .body(ByteBody::from(body))
++        .unwrap()
++}
++
++fn redirect(to: &str, cookies: &[String]) -> Response {
++    let mut b = Response::builder()
++        .status(StatusCode::SEE_OTHER)
++        .header("location", to)
++        .header("cache-control", "no-store");
++    for c in cookies {
++        b = b.header("set-cookie", c);
++    }
++    b.body(ByteBody::empty()).unwrap()
++}
++
++pub(super) fn lang_of(headers: &hyper::HeaderMap) -> Lang {
++    Lang::from_accept_language(headers.get("accept-language").and_then(|v| v.to_str().ok()))
++}
++
++/// Reads a form-encoded body (or the query for GET requests), keeping repeated fields.
++pub(super) async fn params_multi(req: Request<Incoming>) -> Result<Vec<(String, String)>, LtiError> {
++    let (parts, body) = req.into_parts();
++    let raw: Vec<u8> = if parts.method == Method::GET {
++        parts.uri.query().unwrap_or("").as_bytes().to_vec()
++    } else {
++        let is_form = parts.headers.get("content-type")
++            .and_then(|v| v.to_str().ok())
++            .is_some_and(|v| v.starts_with("application/x-www-form-urlencoded"));
++        if !is_form {
++            return Err(LtiError::BadRequest("bad_request"));
++        }
++        let body = download_body(body).await.map_err(|_| LtiError::BadRequest("bad_request"))?;
++        if body.len() > 256 * 1024 {
++            return Err(LtiError::BadRequest("bad_request"));
++        }
++        body.to_vec()
++    };
++
++    Ok(form_urlencoded::parse(&raw).map(|(k, v)| (k.into_owned(), v.into_owned())).collect())
++}
++
++/// Like [`params_multi`], but keeps only the first value of each field:
++/// duplicates are suspicious and taking the first is at least deterministic.
++pub(super) async fn params(req: Request<Incoming>) -> Result<HashMap<String, String>, LtiError> {
++    let mut out = HashMap::new();
++    for (k, v) in params_multi(req).await? {
++        out.entry(k).or_insert(v);
++    }
++    Ok(out)
++}
++
++fn cookie_value(headers: &hyper::HeaderMap, name: &str) -> Option<String> {
++    headers.get_all("cookie").iter()
++        .filter_map(|v| v.to_str().ok())
++        .flat_map(|v| v.split(';'))
++        .filter_map(|kv| kv.trim().split_once('='))
++        .find(|(k, _)| *k == name)
++        .map(|(_, v)| v.to_string())
++}
++
++
++// ===== Step 1: OIDC login initiation ========================================
++
++async fn login(req: Request<Incoming>, ctx: &Context) -> Result<Response, LtiError> {
++    let p = params(req).await?;
++    let cfg = &ctx.config.auth.lti;
++
++    let issuer = p.get("iss").ok_or(LtiError::BadRequest("bad_request"))?;
++    let login_hint = p.get("login_hint").ok_or(LtiError::BadRequest("bad_request"))?;
++    let client_id = p.get("client_id").map(String::as_str);
++
++    let platform = platform::find(ctx, issuer, client_id).await?
++        .ok_or_else(|| LtiError::Rejected(format!("login from unknown platform '{issuer}'")))?;
++
++    // Where to go after the launch. Only the path on our own origin survives.
++    let target = p.get("target_link_uri")
++        .and_then(|t| urls::safe_target(t, &cfg.base()))
++        .unwrap_or_else(|| "/".to_string());
++
++    let state = random_token(24);
++    let nonce = random_token(24);
++
++    let db = ctx.db_pool.get().await?;
++    db.execute(
++        "delete from lti_login_state where extract(epoch from now() - created) > $1::double precision",
++        &[&(LOGIN_TTL_SECS as f64)],
++    ).await?;
++    db.execute(
++        "insert into lti_login_state (state, nonce, issuer, client_id, target_link_uri) \
++            values ($1, $2, $3, $4, $5)",
++        &[&state, &nonce, &platform.issuer, &platform.client_id, &target],
++    ).await?;
++
++    let redirect_uri = urls::join(&cfg.base(), "/~lti/launch");
++    let mut query: Vec<(&str, &str)> = vec![
++        ("scope", "openid"),
++        ("response_type", "id_token"),
++        ("client_id", &platform.client_id),
++        ("redirect_uri", &redirect_uri),
++        ("login_hint", login_hint),
++        ("state", &state),
++        ("response_mode", "form_post"),
++        ("nonce", &nonce),
++        ("prompt", "none"),
++    ];
++    if let Some(hint) = p.get("lti_message_hint") {
++        query.push(("lti_message_hint", hint));
++    }
++    let sep = if platform.auth_login_url.contains('?') { '&' } else { '?' };
++    let location = format!("{}{sep}{}", platform.auth_login_url, urls::build_query(&query));
++
++    // The launch is a cross-site POST, so the cookie has to be `SameSite=None`.
++    let cookie = format!(
++        "{STATE_COOKIE}={state}; Path=/~lti; Max-Age={LOGIN_TTL_SECS}; Secure; HttpOnly; SameSite=None"
++    );
++    Ok(redirect(&location, &[cookie]))
++}
++
++
++// ===== Step 2: launch =======================================================
++
++/// Verified launch data we care about.
++struct Launch {
++    platform: Platform,
++    payload: Value,
++    target: String,
++}
++
++async fn launch(req: Request<Incoming>, ctx: &Context, lti: &Lti) -> Result<Response, LtiError> {
++    let headers = req.headers().clone();
++    let lang = lang_of(&headers);
++    let p = params(req).await?;
++    let cfg = &ctx.config.auth.lti;
++
++    if let Some(err) = p.get("error") {
++        return Err(LtiError::Rejected(format!(
++            "platform reported '{err}': {}", p.get("error_description").map_or("", String::as_str),
++        )));
++    }
++    let id_token = p.get("id_token").ok_or(LtiError::BadRequest("bad_request"))?;
++    let state = p.get("state").ok_or(LtiError::BadRequest("bad_request"))?;
++
++    // The state is single use.
++    let db = ctx.db_pool.get().await?;
++    let row = db.query_opt(
++        "delete from lti_login_state where state = $1 \
++            returning nonce, issuer, client_id, target_link_uri, \
++                extract(epoch from now() - created)::float8",
++        &[state],
++    ).await?;
++    let Some(row) = row else {
++        return Err(LtiError::Rejected("unknown or already used 'state'".into()));
++    };
++    let (nonce, issuer, client_id, target, age): (String, String, String, Option<String>, f64)
++        = (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4));
++    drop(db);
++    if age > LOGIN_TTL_SECS as f64 {
++        return Err(LtiError::Rejected("login took too long".into()));
++    }
++
++    // Login CSRF protection: the browser that finishes the login must be the
++    // one that started it. Some browsers block third-party cookies in iframes;
++    // admins can turn this check off with `require_state_cookie = false`.
++    if cfg.require_state_cookie && cookie_value(&headers, STATE_COOKIE).as_deref() != Some(state) {
++        return Err(LtiError::Rejected(
++            "state cookie missing or wrong (third-party cookies blocked?)".into(),
++        ));
++    }
++
++    let platform = platform::find(ctx, &issuer, Some(&client_id)).await?
++        .ok_or_else(|| LtiError::Rejected("platform vanished during login".into()))?;
++
++    // Verify the signature. If the key is unknown, the platform may have
++    // rotated keys: refetch once.
++    let mut keys = platform::keys(ctx, &platform, false).await?;
++    let verified = match verify_platform_token(id_token, &keys) {
++        Err(VerifyError::UnknownKey | VerifyError::BadSignature) => {
++            keys = platform::keys(ctx, &platform, true).await?;
++            verify_platform_token(id_token, &keys)
++        }
++        other => other,
++    };
++    let (_, payload) = verified.map_err(|e| LtiError::Rejected(format!("token verification: {e:?}")))?;
++
++    check_claims(&payload, &platform, &nonce)?;
++
++    let launch = Launch {
++        platform,
++        payload,
++        target: target.unwrap_or_else(|| "/".into()),
++    };
++
++    let message_type = claim(&launch.payload, "message_type").and_then(|v| v.as_str()).unwrap_or("");
++    match message_type {
++        "LtiResourceLinkRequest" => resource_link(ctx, lti, launch, &headers, lang).await,
++        "LtiDeepLinkingRequest" => deeplink::start(ctx, lti, launch.platform, launch.payload, lang).await,
++        other => Err(LtiError::Rejected(format!("unsupported message_type '{other}'"))),
++    }
++}
++
++fn check_claims(payload: &Value, platform: &Platform, nonce: &str) -> Result<(), LtiError> {
++    let s = |v: Option<&Value>| v.and_then(|v| v.as_str());
++    let aud = match payload.get("aud") {
++        Some(Value::String(a)) => vec![a.as_str()],
++        Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).collect(),
++        _ => vec![],
++    };
++    let claims = claims::Claims {
++        iss: s(payload.get("iss")),
++        aud,
++        azp: s(payload.get("azp")),
++        exp: payload.get("exp").and_then(|v| v.as_i64()),
++        iat: payload.get("iat").and_then(|v| v.as_i64()),
++        nonce: s(payload.get("nonce")),
++        sub: s(payload.get("sub")),
++        version: s(claim(payload, "version")),
++        message_type: s(claim(payload, "message_type")),
++        deployment_id: s(claim(payload, "deployment_id")),
++    };
++    let expected = claims::Expected {
++        issuer: &platform.issuer,
++        client_id: &platform.client_id,
++        nonce,
++        deployment_ids: &platform.deployment_ids,
++        now: unix_now(),
++        skew: 30,
++    };
++    claims::check(&claims, &expected).map_err(|e| LtiError::Rejected(e.describe().into()))
++}
++
++
++// ===== Resource link launch: log the user in and show the content ===========
++
++/// The user as described by a launch.
++struct LaunchUser {
++    username: String,
++    display_name: String,
++    email: Option<String>,
++    lti_roles: Vec<String>,
++    context_id: Option<String>,
++}
++
++fn launch_user(payload: &Value, platform: &Platform, cfg: &LtiConfig) -> Result<LaunchUser, LtiError> {
++    let text = |name: &str| payload.get(name).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
++    let custom = claim(payload, "custom");
++
++    let source = platform.username_source.unwrap_or(cfg.username_source);
++    let username = match source {
++        UsernameSource::PreferredUsername => text("preferred_username").map(String::from),
++        UsernameSource::Email => text("email").map(String::from),
++        UsernameSource::Sub => text("sub").map(String::from),
++        UsernameSource::Custom => custom
++            .and_then(|c| c.get(&cfg.username_custom_param))
++            .and_then(|v| v.as_str())
++            // Platforms that do not know a variable send it back unexpanded.
++            .filter(|v| !v.is_empty() && !v.starts_with('$'))
++            .map(String::from),
++    };
++    let username = username.ok_or_else(|| LtiError::Rejected(format!(
++        "launch carries no username (username_source = {source:?}); \
++            for Moodle add the custom parameter '{}=$User.username' to the tool", cfg.username_custom_param,
++    )))?;
++    if username.len() > 200 || username.chars().any(char::is_control) {
++        return Err(LtiError::Rejected("unusable username".into()));
++    }
++
++    let given = text("given_name");
++    let family = text("family_name");
++    let display_name = text("name").map(String::from)
++        .or_else(|| match (given, family) {
++            (Some(g), Some(f)) => Some(format!("{g} {f}")),
++            (Some(n), None) | (None, Some(n)) => Some(n.to_string()),
++            _ => None,
++        })
++        .unwrap_or_else(|| username.clone());
++
++    let lti_roles = claim(payload, "roles")
++        .and_then(|v| v.as_array())
++        .map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect())
++        .unwrap_or_default();
++    let context_id = claim(payload, "context")
++        .and_then(|c| c.get("id"))
++        .and_then(|v| v.as_str())
++        .map(String::from);
++
++    Ok(LaunchUser {
++        username,
++        display_name,
++        email: text("email").map(String::from),
++        lti_roles,
++        context_id,
++    })
++}
++
++fn role_mapping(cfg: &LtiConfig) -> roles::RoleMapping {
++    roles::RoleMapping {
++        prefix: cfg.roles.prefix.clone(),
++        instructor_extra: cfg.roles.instructor_extra.clone(),
++        learner_extra: cfg.roles.learner_extra.clone(),
++        administrator_extra: cfg.roles.administrator_extra.clone(),
++        course_roles: cfg.roles.course_roles,
++    }
++}
++
++/// Builds the Tobira user for a launch.
++async fn build_user(ctx: &Context, lu: &LaunchUser) -> Result<User, LtiError> {
++    let cfg = &ctx.config.auth.lti;
++    let lti_roles = roles::role_names(&lu.lti_roles, lu.context_id.as_deref(), &role_mapping(cfg));
++
++    let mut user = match cfg.user_mapping {
++        UserMapping::Lti => User {
++            username: lu.username.clone(),
++            display_name: lu.display_name.clone(),
++            email: lu.email.clone(),
++            roles: Default::default(),
++            user_role: format!("ROLE_USER_{}", roles::sanitize_for_role(&lu.username).to_uppercase()),
++            user_realm_handle: None,
++        },
++        UserMapping::Opencast => opencast_user(ctx, &lu.username).await?
++            .ok_or_else(|| LtiError::Rejected(format!(
++                "user '{}' does not exist in Opencast (user_mapping = \"opencast\")", lu.username,
++            )))?,
++    };
++    if user.user_role.is_empty() {
++        user.user_role = format!("ROLE_USER_{}", roles::sanitize_for_role(&lu.username).to_uppercase());
++    }
++
++    user.roles.insert(ROLE_ANONYMOUS.to_string());
++    user.roles.insert(ROLE_USER.to_string());
++    user.roles.insert(user.user_role.clone());
++    user.roles.extend(lti_roles);
++    Ok(user)
++}
++
++/// Looks up a user in Opencast without knowing their password, by acting as
++/// that user with the credentials Tobira uses for syncing.
++///
++/// NOTE: relies on Opencast's `X-RUN-AS-USER` support for admin accounts. If
++/// your Opencast does not allow it, use `user_mapping = "lti"`.
++async fn opencast_user(ctx: &Context, username: &str) -> Result<Option<User>, LtiError> {
++    use secrecy::ExposeSecret;
++
++    let req = Request::get(ctx.config.opencast.sync_node().clone().with_path_and_query("/info/me.json"))
++        .header(hyper::header::AUTHORIZATION, ctx.config.opencast.basic_auth_header().expose_secret())
++        .header("x-run-as-user", username)
++        .body(ByteBody::empty())
++        .map_err(|e| LtiError::Internal(e.into()))?;
++    let reply = platform::http_send(ctx, req).await?;
++    if !reply.status.is_success() {
++        return Ok(None);
++    }
++
++    let info: Value = serde_json::from_slice(&reply.body).map_err(|e| LtiError::Internal(e.into()))?;
++    let me = info.get("user").ok_or_else(|| LtiError::Internal(anyhow!("no 'user' in info/me.json")))?;
++    // Opencast reports the effective user. If impersonation was ignored we
++    // would end up as the sync user: refuse that.
++    if me.get("username").and_then(|v| v.as_str()) != Some(username) {
++        return Ok(None);
++    }
++    let roles = info.get("roles")
++        .and_then(|r| r.as_array())
++        .map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect())
++        .unwrap_or_default();
++    Ok(Some(User {
++        username: username.to_string(),
++        display_name: me.get("name").and_then(|v| v.as_str()).unwrap_or(username).to_string(),
++        email: me.get("email").and_then(|v| v.as_str()).map(String::from),
++        roles,
++        user_role: info.get("userRole").and_then(|v| v.as_str()).unwrap_or("").to_string(),
++        user_realm_handle: None,
++    }))
++}
++
++async fn resource_link(
++    ctx: &Context,
++    lti: &Lti,
++    launch: Launch,
++    headers: &hyper::HeaderMap,
++    lang: Lang,
++) -> Result<Response, LtiError> {
++    let cfg = &ctx.config.auth.lti;
++    let lu = launch_user(&launch.payload, &launch.platform, cfg)?;
++    let user = build_user(ctx, &lu).await?;
++
++    // What to open: the resource link's own custom parameters win over the
++    // `target_link_uri` of the login.
++    let custom: Vec<(String, String)> = claim(&launch.payload, "custom")
++        .and_then(|c| c.as_object())
++        .map(|o| o.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect())
++        .unwrap_or_default();
++    let custom_refs: Vec<(&str, &str)> = custom.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
++    let target = content::landing_path(&custom_refs)
++        .or_else(|| urls::safe_target(&launch.target, &cfg.base()))
++        .unwrap_or_else(|| "/".into());
++
++    remember_context(ctx, &launch.platform, &launch.payload).await;
++    maybe_refresh_roster(ctx, lti, &launch.platform, &launch.payload).await;
++
++    // Inside an iframe, cookies of our own origin are often blocked. If so
++    // (`iframe_handoff`), do not log in here but offer a button that opens
++    // Tobira in a new tab, authenticated through a one-time token.
++    let presentation = claim(&launch.payload, "launch_presentation")
++        .and_then(|p| p.get("document_target"))
++        .and_then(|v| v.as_str());
++    let in_iframe = presentation == Some("iframe") || headers.get("sec-fetch-dest")
++        .and_then(|v| v.to_str().ok()) == Some("iframe");
++    let site = ctx.config.general.site_title.default().to_string();
++
++    if in_iframe && cfg.iframe_handoff {
++        let token = random_token(32);
++        let roles = user.roles.iter().cloned().collect::<Vec<_>>();
++        let db = ctx.db_pool.get().await?;
++        db.execute(
++            "delete from lti_handoff where extract(epoch from now() - created) > $1::double precision",
++            &[&(HANDOFF_TTL_SECS as f64)],
++        ).await?;
++        db.execute(
++            "insert into lti_handoff (token, username, display_name, email, roles, user_role, target) \
++                values ($1, $2, $3, $4, $5, $6, $7)",
++            &[&token, &user.username, &user.display_name, &user.email, &roles, &user.user_role, &target],
++        ).await?;
++        let url = format!("{}?token={token}", urls::join(&cfg.base(), "/~lti/enter"));
++        return Ok(html_response(StatusCode::OK, pages::handoff_page(lang, &site, &url)));
++    }
++
++    let session = create_session(ctx, &user).await?;
++    Ok(redirect(&urls::join(&cfg.base(), &target), &[session]))
++}
++
++/// Persists a session and returns the `set-cookie` value.
++async fn create_session(ctx: &Context, user: &User) -> Result<String, LtiError> {
++    let db = ctx.db_pool.get().await?;
++    let session_id = user.persist_new_session(&db).await?;
++    // `Lax` is right for the cookie when we are the top-level page. Inside
++    // iframes that cookie is simply not sent; see `iframe_handoff`.
++    Ok(session_id.set_cookie(ctx.config.auth.session.duration).to_string())
++}
++
++/// Stores the course info of a launch. Best effort: failure is only logged.
++async fn remember_context(ctx: &Context, platform: &Platform, payload: &Value) {
++    let Some(context) = claim(payload, "context") else { return };
++    let Some(id) = context.get("id").and_then(|v| v.as_str()) else { return };
++    let title = context.get("title").and_then(|v| v.as_str());
++    let label = context.get("label").and_then(|v| v.as_str());
++
++    let res = async {
++        let db = ctx.db_pool.get().await?;
++        db.execute(
++            "insert into lti_contexts (issuer, client_id, context_id, title, label) \
++                values ($1, $2, $3, $4, $5) \
++                on conflict (issuer, client_id, context_id) \
++                do update set title = excluded.title, label = excluded.label",
++            &[&platform.issuer, &platform.client_id, &id, &title, &label],
++        ).await?;
++        Ok::<_, anyhow::Error>(())
++    }.await;
++    if let Err(e) = res {
++        warn!("LTI: failed to store course info: {e:#}");
++    }
++}
++
++/// Refreshes the stored roster if NRPS is available and the stored one is
++/// outdated. Runs inline but is time-boxed, so a slow LMS cannot block a launch
++/// for long. Errors are logged, never shown.
++async fn maybe_refresh_roster(ctx: &Context, lti: &Lti, platform: &Platform, payload: &Value) {
++    if !ctx.config.auth.lti.nrps.enabled || platform.token_url.is_none() {
++        return;
++    }
++    let Some(endpoint) = claim_nrps(payload) else { return };
++    let Some(context_id) = claim(payload, "context").and_then(|c| c.get("id")).and_then(|v| v.as_str()) else {
++        return;
++    };
++
++    let run = async {
++        if !nrps::roster_is_stale(ctx, platform, context_id).await? {
++            return Ok(None);
++        }
++        nrps::refresh_roster(ctx, lti, platform, &endpoint, context_id).await.map(Some)
++    };
++    match tokio::time::timeout(std::time::Duration::from_secs(8), run).await {
++        Ok(Ok(Some(n))) => debug!("LTI: stored {n} roster entries for course '{context_id}'"),
++        Ok(Ok(None)) => {}
++        Ok(Err(e)) => warn!("LTI: roster refresh for course '{context_id}' failed: {e:#}"),
++        Err(_) => warn!("LTI: roster refresh for course '{context_id}' timed out"),
++    }
++}
++
++fn claim_nrps(payload: &Value) -> Option<nrps::NrpsEndpoint> {
++    payload.get("https://purl.imsglobal.org/spec/lti-nrps/claim/namesroleservice")
++        .and_then(nrps::NrpsEndpoint::from_claim)
++}
++
++/// Hand-off: redeem a one-time token and log the user in.
++async fn enter(req: Request<Incoming>, ctx: &Context) -> Result<Response, LtiError> {
++    let p = params(req).await?;
++    let token = p.get("token").ok_or(LtiError::BadRequest("bad_request"))?;
++
++    let db = ctx.db_pool.get().await?;
++    let row = db.query_opt(
++        "delete from lti_handoff where token = $1 \
++            returning username, display_name, email, roles, user_role, target, \
++                extract(epoch from now() - created)::float8",
++        &[token],
++    ).await?;
++    let row = row.ok_or_else(|| LtiError::Rejected("unknown or already used hand-off token".into()))?;
++    let age: f64 = row.get(6);
++    if age > HANDOFF_TTL_SECS as f64 {
++        return Err(LtiError::Rejected("hand-off token expired".into()));
++    }
++    let roles: Vec<String> = row.get(3);
++    let user = User {
++        username: row.get(0),
++        display_name: row.get(1),
++        email: row.get(2),
++        roles: roles.into_iter().collect(),
++        user_role: row.get(4),
++        user_realm_handle: None,
++    };
++    let target: String = row.get(5);
++    drop(db);
++
++    let cookie = create_session(ctx, &user).await?;
++    let target = urls::safe_target(&target, &ctx.config.auth.lti.base()).unwrap_or_else(|| "/".into());
++    Ok(redirect(&target, &[cookie]))
++}
++
+diff --git a/backend/src/auth/lti/nrps.rs b/backend/src/auth/lti/nrps.rs
+new file mode 100644
+index 00000000..cc21583b
+--- /dev/null
++++ b/backend/src/auth/lti/nrps.rs
+@@ -0,0 +1,188 @@
++//! Names and Role Provisioning Services 2.0: fetching a course roster.
++//!
++//! Authentication uses the OAuth2 client credentials grant with a signed JWT
++//! as client assertion (RFC 7523), as required by LTI Advantage.
++
++use hyper::Request;
++use serde_json::{json, Value};
++
++use crate::{http::Context, prelude::*, util::ByteBody};
++use super::{
++    Lti,
++    platform::{http_send, Platform},
++    roles::{normalize_all, LtiRole},
++    urls::{build_query, link_next},
++};
++
++const SCOPE_MEMBERSHIP: &str = "https://purl.imsglobal.org/spec/lti-nrps/scope/contextmembership.readonly";
++
++/// Where to find the roster, from the launch claim.
++#[derive(Debug, Clone)]
++pub(crate) struct NrpsEndpoint {
++    pub(crate) url: String,
++}
++
++impl NrpsEndpoint {
++    pub(crate) fn from_claim(claim: &Value) -> Option<Self> {
++        let url = claim.get("context_memberships_url")?.as_str()?;
++        super::urls::is_https_or_local(url).then(|| Self { url: url.to_string() })
++    }
++}
++
++/// Requests an access token for the membership scope.
++async fn access_token(ctx: &Context, lti: &Lti, platform: &Platform) -> Result<String> {
++    let token_url = platform.token_url.as_deref()
++        .ok_or_else(|| anyhow!("platform has no 'token_url' configured"))?;
++    let key = &lti.key;
++
++    let now = unix_now();
++    let assertion = key.sign(&json!({
++        "iss": platform.client_id,
++        "sub": platform.client_id,
++        "aud": token_url,
++        "iat": now,
++        "exp": now + 60,
++        "jti": super::random_token(16),
++    }))?;
++
++    let form = build_query(&[
++        ("grant_type", "client_credentials"),
++        ("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"),
++        ("client_assertion", &assertion),
++        ("scope", SCOPE_MEMBERSHIP),
++    ]);
++    let req = Request::post(token_url)
++        .header("content-type", "application/x-www-form-urlencoded")
++        .header("accept", "application/json")
++        .body(ByteBody::from(form))?;
++    let reply = http_send(ctx, req).await?;
++    if !reply.status.is_success() {
++        bail!("token endpoint replied with {}: {}", reply.status,
++            String::from_utf8_lossy(&reply.body).chars().take(200).collect::<String>());
++    }
++    let json: Value = serde_json::from_slice(&reply.body)?;
++    json.get("access_token")
++        .and_then(|t| t.as_str())
++        .map(String::from)
++        .ok_or_else(|| anyhow!("token response has no access_token"))
++}
++
++#[derive(Debug)]
++pub(crate) struct Member {
++    pub(crate) user_id: String,
++    pub(crate) name: Option<String>,
++    pub(crate) email: Option<String>,
++    pub(crate) roles: Vec<String>,
++    pub(crate) active: bool,
++}
++
++/// Downloads the whole roster (following `rel="next"` links up to `max_pages`).
++pub(crate) async fn fetch_roster(
++    ctx: &Context,
++    lti: &Lti,
++    platform: &Platform,
++    endpoint: &NrpsEndpoint,
++    max_pages: u32,
++) -> Result<Vec<Member>> {
++    let token = access_token(ctx, lti, platform).await?;
++    let mut members = Vec::new();
++    let mut url = endpoint.url.clone();
++
++    for _ in 0..max_pages.max(1) {
++        let req = Request::get(&url)
++            .header("authorization", format!("Bearer {token}"))
++            .header("accept", "application/vnd.ims.lti-nrps.v2.membershipcontainer+json")
++            .body(ByteBody::empty())?;
++        let reply = http_send(ctx, req).await?;
++        if !reply.status.is_success() {
++            bail!("memberships endpoint replied with {}", reply.status);
++        }
++        let json: Value = serde_json::from_slice(&reply.body)?;
++        for m in json.get("members").and_then(|m| m.as_array()).into_iter().flatten() {
++            let Some(user_id) = m.get("user_id").and_then(|v| v.as_str()) else { continue };
++            members.push(Member {
++                user_id: user_id.to_string(),
++                name: m.get("name").and_then(|v| v.as_str()).map(String::from),
++                email: m.get("email").and_then(|v| v.as_str()).map(String::from),
++                roles: m.get("roles")
++                    .and_then(|v| v.as_array())
++                    .map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect())
++                    .unwrap_or_default(),
++                active: m.get("status").and_then(|v| v.as_str()).map_or(true, |s| s == "Active"),
++            });
++        }
++
++        let next = reply.headers.get_all("link").iter()
++            .filter_map(|v| v.to_str().ok())
++            .find_map(link_next);
++        match next {
++            Some(next) if super::urls::is_https_or_local(&next) => url = next,
++            _ => return Ok(members),
++        }
++    }
++
++    warn!("LTI NRPS: stopped after {max_pages} pages; the roster might be incomplete");
++    Ok(members)
++}
++
++/// Fetches the roster and replaces what is stored for the course.
++pub(crate) async fn refresh_roster(
++    ctx: &Context,
++    lti: &Lti,
++    platform: &Platform,
++    endpoint: &NrpsEndpoint,
++    context_id: &str,
++) -> Result<usize> {
++    let members = fetch_roster(ctx, lti, platform, endpoint, ctx.config.auth.lti.nrps.max_pages).await?;
++
++    let mut db = ctx.db_pool.get().await?;
++    let tx = db.transaction().await?;
++    tx.execute(
++        "delete from lti_members where issuer = $1 and client_id = $2 and context_id = $3",
++        &[&platform.issuer, &platform.client_id, &context_id],
++    ).await?;
++    for m in &members {
++        let roles = normalize_all(&m.roles).into_iter()
++            .filter(|r| *r != LtiRole::Other)
++            .map(|r| r.upper().to_string())
++            .collect::<Vec<_>>();
++        let status = if m.active { "Active" } else { "Inactive" };
++        tx.execute(
++            "insert into lti_members (issuer, client_id, context_id, user_id, name, email, roles, status) \
++                values ($1, $2, $3, $4, $5, $6, $7, $8) \
++                on conflict do nothing",
++            &[&platform.issuer, &platform.client_id, &context_id, &m.user_id,
++                &m.name, &m.email, &roles, &status],
++        ).await?;
++    }
++    tx.execute(
++        "update lti_contexts set roster_fetched = now() \
++            where issuer = $1 and client_id = $2 and context_id = $3",
++        &[&platform.issuer, &platform.client_id, &context_id],
++    ).await?;
++    tx.commit().await?;
++
++    Ok(members.len())
++}
++
++/// Whether the stored roster of a course is older than the configured cache time.
++pub(crate) async fn roster_is_stale(
++    ctx: &Context,
++    platform: &Platform,
++    context_id: &str,
++) -> Result<bool> {
++    let db = ctx.db_pool.get().await?;
++    let secs = ctx.config.auth.lti.nrps.cache_duration.as_secs_f64();
++    let row = db.query_opt(
++        "select roster_fetched is null or extract(epoch from now() - roster_fetched) > $4 \
++            from lti_contexts where issuer = $1 and client_id = $2 and context_id = $3",
++        &[&platform.issuer, &platform.client_id, &context_id, &secs],
++    ).await?;
++    Ok(row.map_or(true, |r| r.get(0)))
++}
++
++fn unix_now() -> i64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map_or(0, |d| d.as_secs() as i64)
++}
+diff --git a/backend/src/auth/lti/pages.rs b/backend/src/auth/lti/pages.rs
+new file mode 100644
+index 00000000..e51c7cae
+--- /dev/null
++++ b/backend/src/auth/lti/pages.rs
+@@ -0,0 +1,570 @@
++//! Server-rendered HTML pages of the LTI integration.
++//!
++//! Deep Linking selection, the iframe hand-off and the registration result are
++//! plain HTML on purpose: they work inside the LMS iframe where Tobira's
++//! single page app (and its session cookie) are not available, and they need
++//! no JavaScript beyond one `form.submit()`.
++//!
++//! Everything here is a pure function from data to `String`, so the pages can
++//! be unit tested (in particular: escaping) without a running server.
++
++/// Escapes text for use in HTML element content and double-quoted attributes.
++pub(crate) fn esc(input: &str) -> String {
++    let mut out = String::with_capacity(input.len() + 8);
++    for c in input.chars() {
++        match c {
++            '&' => out.push_str("&amp;"),
++            '<' => out.push_str("&lt;"),
++            '>' => out.push_str("&gt;"),
++            '"' => out.push_str("&quot;"),
++            '\'' => out.push_str("&#39;"),
++            c => out.push(c),
++        }
++    }
++    out
++}
++
++/// UI language of the pages.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum Lang {
++    De,
++    En,
++}
++
++impl Lang {
++    /// Picks German if the `Accept-Language` header prefers it, English
++    /// otherwise. Only the first listed language matters.
++    pub(crate) fn from_accept_language(header: Option<&str>) -> Self {
++        let first = header
++            .and_then(|h| h.split(',').next())
++            .map(|s| s.trim().to_ascii_lowercase())
++            .unwrap_or_default();
++        if first.starts_with("de") { Lang::De } else { Lang::En }
++    }
++
++    fn code(self) -> &'static str {
++        match self {
++            Lang::De => "de",
++            Lang::En => "en",
++        }
++    }
++}
++
++/// All user-visible strings.
++struct T {
++    pick_title: &'static str,
++    pick_intro: &'static str,
++    search: &'static str,
++    search_placeholder: &'static str,
++    all: &'static str,
++    videos: &'static str,
++    series: &'static str,
++    playlists: &'static str,
++    insert: &'static str,
++    insert_n: &'static str,
++    nothing_found: &'static str,
++    carried: &'static str,
++    single_hint: &'static str,
++    signed_in_as: &'static str,
++    course: &'static str,
++    kind_video: &'static str,
++    kind_series: &'static str,
++    kind_playlist: &'static str,
++    handoff_title: &'static str,
++    handoff_text: &'static str,
++    handoff_button: &'static str,
++    redirecting: &'static str,
++    continue_btn: &'static str,
++    reg_done_title: &'static str,
++    reg_done_text: &'static str,
++    reg_close: &'static str,
++    error_title: &'static str,
++    error_back: &'static str,
++}
++
++fn t(lang: Lang) -> T {
++    match lang {
++        Lang::De => T {
++            pick_title: "Inhalt aus dem Videoportal auswählen",
++            pick_intro: "Wählen Sie Videos, Serien oder Playlists aus. Sie werden als Aktivität in Ihren Kurs eingefügt.",
++            search: "Suchen",
++            search_placeholder: "Titel suchen …",
++            all: "Alles",
++            videos: "Videos",
++            series: "Serien",
++            playlists: "Playlists",
++            insert: "Auswahl einfügen",
++            insert_n: "einfügen",
++            nothing_found: "Keine passenden Inhalte gefunden. Es werden nur Inhalte angezeigt, die Sie sehen dürfen.",
++            carried: "weitere ausgewählt",
++            single_hint: "Ihre Lernplattform erlaubt hier nur eine Auswahl.",
++            signed_in_as: "Angemeldet als",
++            course: "Kurs",
++            kind_video: "Video",
++            kind_series: "Serie",
++            kind_playlist: "Playlist",
++            handoff_title: "Videoportal in neuem Tab öffnen",
++            handoff_text: "Ihr Browser blockiert Cookies in eingebetteten Fenstern. Öffnen Sie das Videoportal deshalb in einem eigenen Tab; Sie sind dort automatisch angemeldet.",
++            handoff_button: "Videoportal öffnen",
++            redirecting: "Sie werden zur Lernplattform zurückgeleitet …",
++            continue_btn: "Weiter",
++            reg_done_title: "Registrierung abgeschlossen",
++            reg_done_text: "Das Videoportal wurde in Ihrer Lernplattform als LTI-Tool eingerichtet. Aktivieren Sie das Tool dort noch, damit Lehrende es nutzen können.",
++            reg_close: "Fenster schließen",
++            error_title: "Das hat leider nicht geklappt",
++            error_back: "Zurück zur Lernplattform",
++        },
++        Lang::En => T {
++            pick_title: "Choose content from the video portal",
++            pick_intro: "Pick videos, series or playlists. They are added to your course as activities.",
++            search: "Search",
++            search_placeholder: "Search titles …",
++            all: "All",
++            videos: "Videos",
++            series: "Series",
++            playlists: "Playlists",
++            insert: "Insert selection",
++            insert_n: "insert",
++            nothing_found: "No matching content found. Only content you are allowed to see is listed.",
++            carried: "more selected",
++            single_hint: "Your learning platform allows a single selection here.",
++            signed_in_as: "Signed in as",
++            course: "Course",
++            kind_video: "Video",
++            kind_series: "Series",
++            kind_playlist: "Playlist",
++            handoff_title: "Open the video portal in a new tab",
++            handoff_text: "Your browser blocks cookies inside embedded windows. Open the video portal in its own tab instead; you are signed in there automatically.",
++            handoff_button: "Open video portal",
++            redirecting: "Sending you back to your learning platform …",
++            continue_btn: "Continue",
++            reg_done_title: "Registration complete",
++            reg_done_text: "The video portal has been set up as an LTI tool in your learning platform. Activate the tool there so that teachers can use it.",
++            reg_close: "Close window",
++            error_title: "That did not work",
++            error_back: "Back to the learning platform",
++        },
++    }
++}
++
++const CSS: &str = r#"
++:root{--accent:#0f6d7a;--accent-dark:#0a525c;--ink:#1d2730;--muted:#5d6b76;--line:#d9e0e5;--bg:#f4f6f8;--card:#fff;--sel:#e6f3f5}
++*{box-sizing:border-box}
++html{font-size:16px}
++body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
++main{max-width:920px;margin:0 auto;padding:20px 16px 96px}
++h1{font-size:1.35rem;margin:0 0 4px}
++.intro{color:var(--muted);margin:0 0 14px}
++.meta{display:flex;gap:18px;flex-wrap:wrap;color:var(--muted);font-size:.85rem;margin-bottom:14px}
++.meta b{color:var(--ink);font-weight:600}
++.bar{display:flex;gap:8px;margin-bottom:12px}
++.bar input[type=search]{flex:1;min-width:0;padding:9px 12px;border:1px solid var(--line);border-radius:6px;font:inherit;background:#fff}
++.bar input[type=search]:focus{outline:2px solid var(--accent);outline-offset:-1px}
++button,.btn{font:inherit;border-radius:6px;border:1px solid var(--accent);background:var(--accent);color:#fff;padding:9px 16px;cursor:pointer;text-decoration:none;display:inline-block}
++button:hover,.btn:hover{background:var(--accent-dark)}
++button.secondary{background:#fff;color:var(--accent)}
++button.secondary:hover{background:var(--sel)}
++.tabs{display:flex;gap:4px;margin-bottom:12px;border-bottom:1px solid var(--line)}
++.tabs button{background:none;color:var(--muted);border:0;border-bottom:3px solid transparent;border-radius:0;padding:8px 14px}
++.tabs button:hover{color:var(--ink);background:none}
++.tabs button[aria-current=true]{color:var(--accent-dark);border-bottom-color:var(--accent);font-weight:600}
++ul.items{list-style:none;margin:0;padding:0;display:grid;gap:8px}
++li.item{background:var(--card);border:1px solid var(--line);border-radius:8px}
++li.item label{display:flex;gap:12px;align-items:center;padding:10px 12px;cursor:pointer}
++li.item:hover{border-color:#b7c4cc}
++li.item:has(input:checked){border-color:var(--accent);background:var(--sel)}
++.thumb{flex:none;width:112px;height:63px;border-radius:4px;background:#cfd8de center/cover no-repeat;position:relative;overflow:hidden}
++.thumb .badge{position:absolute;right:4px;bottom:4px;background:rgba(0,0,0,.72);color:#fff;font-size:.72rem;padding:1px 5px;border-radius:3px}
++.thumb.series{background:linear-gradient(135deg,#9db8c1,#c6d6dc)}
++.thumb.playlist{background:linear-gradient(135deg,#b8b3cf,#d6d3e6)}
++.info{min-width:0;flex:1}
++.info .title{font-weight:600;display:block;overflow:hidden;text-overflow:ellipsis}
++.info .sub{color:var(--muted);font-size:.85rem}
++.kind{flex:none;font-size:.75rem;text-transform:uppercase;letter-spacing:.04em;color:var(--accent-dark);background:#dcecef;border-radius:999px;padding:2px 9px}
++input[type=checkbox],input[type=radio]{width:18px;height:18px;flex:none;accent-color:var(--accent)}
++.empty{background:var(--card);border:1px dashed var(--line);border-radius:8px;padding:28px;text-align:center;color:var(--muted)}
++.note{color:var(--muted);font-size:.85rem;margin:8px 2px}
++footer.actions{position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:1px solid var(--line);padding:10px 16px}
++footer.actions div{max-width:920px;margin:0 auto;display:flex;justify-content:space-between;align-items:center;gap:12px}
++.card{max-width:520px;margin:12vh auto 0;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:28px}
++.card h1{font-size:1.25rem}
++.card p{color:var(--muted)}
++.err{color:#9b1c1c}
++"#;
++
++fn head(lang: Lang, title: &str) -> String {
++    format!(
++        "<!doctype html>\n<html lang=\"{}\"><head><meta charset=\"utf-8\">\
++         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
++         <meta name=\"robots\" content=\"noindex\"><title>{}</title><style>{}</style></head>",
++        lang.code(),
++        esc(title),
++        CSS,
++    )
++}
++
++/// What kind of Tobira object an item is.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum Kind {
++    Video,
++    Series,
++    Playlist,
++}
++
++impl Kind {
++    pub(crate) fn key(self) -> &'static str {
++        match self {
++            Kind::Video => "video",
++            Kind::Series => "series",
++            Kind::Playlist => "playlist",
++        }
++    }
++
++    pub(crate) fn parse(s: &str) -> Option<Self> {
++        match s {
++            "video" => Some(Kind::Video),
++            "series" => Some(Kind::Series),
++            "playlist" => Some(Kind::Playlist),
++            _ => None,
++        }
++    }
++}
++
++/// One selectable entry.
++#[derive(Debug, Clone)]
++pub(crate) struct Item {
++    pub(crate) kind: Kind,
++    /// Opencast ID.
++    pub(crate) id: String,
++    pub(crate) title: String,
++    /// Second line, e.g. creators and date. Already formatted.
++    pub(crate) subtitle: String,
++    /// Optional thumbnail image URL.
++    pub(crate) thumbnail: Option<String>,
++    /// Optional badge on the thumbnail, e.g. the duration.
++    pub(crate) badge: Option<String>,
++    pub(crate) checked: bool,
++}
++
++/// Everything the selection page needs.
++pub(crate) struct SelectView<'a> {
++    pub(crate) lang: Lang,
++    pub(crate) action: &'a str,
++    pub(crate) ticket: &'a str,
++    pub(crate) site_title: &'a str,
++    pub(crate) user_name: &'a str,
++    pub(crate) context_title: Option<&'a str>,
++    pub(crate) query: &'a str,
++    /// `None` = all kinds.
++    pub(crate) filter: Option<Kind>,
++    pub(crate) items: &'a [Item],
++    /// Selected `kind:id` pairs that are currently not visible in the list.
++    pub(crate) carried: &'a [String],
++    pub(crate) accept_multiple: bool,
++}
++
++fn kind_label(tr: &T, kind: Kind) -> &'static str {
++    match kind {
++        Kind::Video => tr.kind_video,
++        Kind::Series => tr.kind_series,
++        Kind::Playlist => tr.kind_playlist,
++    }
++}
++
++/// Renders the Deep Linking content selection.
++pub(crate) fn select_page(v: &SelectView<'_>) -> String {
++    let tr = t(v.lang);
++    let mut out = head(v.lang, v.site_title);
++    out.push_str("<body><main>");
++    out.push_str(&format!("<h1>{}</h1><p class=\"intro\">{}</p>", esc(tr.pick_title), esc(tr.pick_intro)));
++
++    out.push_str("<div class=\"meta\">");
++    out.push_str(&format!("<span>{} <b>{}</b></span>", esc(tr.signed_in_as), esc(v.user_name)));
++    if let Some(ctx) = v.context_title {
++        out.push_str(&format!("<span>{}: <b>{}</b></span>", esc(tr.course), esc(ctx)));
++    }
++    out.push_str("</div>");
++
++    out.push_str(&format!(
++        "<form method=\"post\" action=\"{}\"><input type=\"hidden\" name=\"ticket\" value=\"{}\">",
++        esc(v.action),
++        esc(v.ticket),
++    ));
++    for carried in v.carried {
++        out.push_str(&format!("<input type=\"hidden\" name=\"carried\" value=\"{}\">", esc(carried)));
++    }
++
++    out.push_str(&format!(
++        "<div class=\"bar\"><input type=\"search\" name=\"q\" value=\"{}\" placeholder=\"{}\" \
++         aria-label=\"{}\" autofocus><button type=\"submit\" name=\"action\" value=\"search\">{}</button></div>",
++        esc(v.query),
++        esc(tr.search_placeholder),
++        esc(tr.search),
++        esc(tr.search),
++    ));
++
++    out.push_str("<div class=\"tabs\" role=\"tablist\">");
++    let tabs: [(&str, Option<Kind>, &str); 4] = [
++        ("all", None, tr.all),
++        ("video", Some(Kind::Video), tr.videos),
++        ("series", Some(Kind::Series), tr.series),
++        ("playlist", Some(Kind::Playlist), tr.playlists),
++    ];
++    for (value, kind, label) in tabs {
++        out.push_str(&format!(
++            "<button type=\"submit\" name=\"filter\" value=\"{}\" role=\"tab\" aria-current=\"{}\">{}</button>",
++            value,
++            v.filter == kind,
++            esc(label),
++        ));
++    }
++    out.push_str("</div>");
++
++    if v.items.is_empty() {
++        out.push_str(&format!("<div class=\"empty\">{}</div>", esc(tr.nothing_found)));
++    } else {
++        let input_type = if v.accept_multiple { "checkbox" } else { "radio" };
++        out.push_str("<ul class=\"items\">");
++        for item in v.items {
++            let thumb_style = item
++                .thumbnail
++                .as_ref()
++                .map(|u| format!(" style=\"background-image:url('{}')\"", esc(&u.replace('\'', "%27"))))
++                .unwrap_or_default();
++            let badge = item
++                .badge
++                .as_ref()
++                .map(|b| format!("<span class=\"badge\">{}</span>", esc(b)))
++                .unwrap_or_default();
++            out.push_str(&format!(
++                "<li class=\"item\"><label><input type=\"{}\" name=\"sel\" value=\"{}:{}\"{}>\
++                 <span class=\"thumb {}\"{}>{}</span>\
++                 <span class=\"info\"><span class=\"title\">{}</span><span class=\"sub\">{}</span></span>\
++                 <span class=\"kind\">{}</span></label></li>",
++                input_type,
++                item.kind.key(),
++                esc(&item.id),
++                if item.checked { " checked" } else { "" },
++                item.kind.key(),
++                thumb_style,
++                badge,
++                esc(&item.title),
++                esc(&item.subtitle),
++                esc(kind_label(&tr, item.kind)),
++            ));
++        }
++        out.push_str("</ul>");
++    }
++
++    if !v.accept_multiple {
++        out.push_str(&format!("<p class=\"note\">{}</p>", esc(tr.single_hint)));
++    }
++
++    out.push_str("<footer class=\"actions\"><div><span class=\"note\">");
++    if !v.carried.is_empty() {
++        out.push_str(&format!("+ {} {}", v.carried.len(), esc(tr.carried)));
++    }
++    out.push_str(&format!(
++        "</span><button type=\"submit\" name=\"action\" value=\"confirm\">{}</button></div></footer>",
++        esc(tr.insert),
++    ));
++    out.push_str("</form></main></body></html>");
++    out
++}
++
++/// A page that immediately POSTs `fields` to `action` (used to return the
++/// signed Deep Linking response to the platform).
++pub(crate) fn auto_post_page(lang: Lang, action: &str, fields: &[(&str, &str)]) -> String {
++    let tr = t(lang);
++    let mut out = head(lang, tr.redirecting);
++    out.push_str(&format!(
++        "<body><main><form id=\"f\" method=\"post\" action=\"{}\">",
++        esc(action),
++    ));
++    for (name, value) in fields {
++        out.push_str(&format!("<input type=\"hidden\" name=\"{}\" value=\"{}\">", esc(name), esc(value)));
++    }
++    out.push_str(&format!(
++        "<p class=\"intro\">{}</p><noscript><button type=\"submit\">{}</button></noscript></form>\
++         <script>document.getElementById('f').submit();</script></main></body></html>",
++        esc(tr.redirecting),
++        esc(tr.continue_btn),
++    ));
++    out
++}
++
++/// Shown when a launch happens inside an iframe: the session cookie cannot be
++/// stored there, so the user gets a button that opens Tobira in a new tab via a
++/// one-time URL.
++pub(crate) fn handoff_page(lang: Lang, site_title: &str, open_url: &str) -> String {
++    let tr = t(lang);
++    let mut out = head(lang, site_title);
++    out.push_str(&format!(
++        "<body><div class=\"card\"><h1>{}</h1><p>{}</p>\
++         <a class=\"btn\" href=\"{}\" target=\"_blank\" rel=\"noopener\">{}</a></div></body></html>",
++        esc(tr.handoff_title),
++        esc(tr.handoff_text),
++        esc(open_url),
++        esc(tr.handoff_button),
++    ));
++    out
++}
++
++/// Shown after a successful dynamic registration. Tells the platform window to
++/// close via the `postMessage` convention from the LTI Dynamic Registration spec.
++pub(crate) fn registration_done_page(lang: Lang, site_title: &str) -> String {
++    let tr = t(lang);
++    let mut out = head(lang, site_title);
++    out.push_str(&format!(
++        "<body><div class=\"card\"><h1>{}</h1><p>{}</p>\
++         <button type=\"button\" onclick=\"closeMe()\">{}</button></div>\
++         <script>function closeMe(){{(window.opener||window.parent).postMessage({{subject:'org.imsglobal.lti.close'}},'*');}}\
++         closeMe();</script></body></html>",
++        esc(tr.reg_done_title),
++        esc(tr.reg_done_text),
++        esc(tr.reg_close),
++    ));
++    out
++}
++
++/// A simple error page. `message` is shown as-is (escaped), so it must be safe
++/// to show to end users; details belong into the log.
++pub(crate) fn error_page(lang: Lang, site_title: &str, message: &str) -> String {
++    let tr = t(lang);
++    let message = error_text(lang, message);
++    let mut out = head(lang, site_title);
++    out.push_str(&format!(
++        "<body><div class=\"card\"><h1 class=\"err\">{}</h1><p>{}</p>\
++         <p class=\"note\">{}</p></div></body></html>",
++        esc(tr.error_title),
++        esc(message),
++        esc(tr.error_back),
++    ));
++    out
++}
++
++/// Turns the error codes used by the handlers into user-facing text. Unknown
++/// codes are shown as they are.
++fn error_text(lang: Lang, code: &str) -> &str {
++    match (code, lang) {
++        ("launch_rejected", Lang::De) => "Der Start aus Ihrer Lernplattform konnte nicht bestätigt werden. \
++            Bitte öffnen Sie die Aktivität erneut. Besteht das Problem weiter, wenden Sie sich an den Support.",
++        ("launch_rejected", Lang::En) => "The launch from your learning platform could not be verified. \
++            Please open the activity again. If the problem persists, contact support.",
++        ("session_expired", Lang::De) => "Die Auswahl ist abgelaufen. Bitte starten Sie sie in Ihrer Lernplattform neu.",
++        ("session_expired", Lang::En) => "This selection has expired. Please start it again from your learning platform.",
++        ("bad_request", Lang::De) => "Die Anfrage ist unvollständig oder ungültig.",
++        ("bad_request", Lang::En) => "The request is incomplete or invalid.",
++        ("internal", Lang::De) => "Es ist ein interner Fehler aufgetreten. Bitte versuchen Sie es später erneut.",
++        ("internal", Lang::En) => "An internal error occurred. Please try again later.",
++        _ => code,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn view<'a>(items: &'a [Item], carried: &'a [String]) -> SelectView<'a> {
++        SelectView {
++            lang: Lang::De,
++            action: "/~lti/select",
++            ticket: "TICKET.abc.def",
++            site_title: "Videoportal",
++            user_name: "Dr. Anna Schmidt",
++            context_title: Some("Analysis I"),
++            query: "",
++            filter: None,
++            items,
++            carried,
++            accept_multiple: true,
++        }
++    }
++
++    fn item(title: &str) -> Item {
++        Item {
++            kind: Kind::Video,
++            id: "0b3f6c1e-aaaa-bbbb-cccc-123456789abc".into(),
++            title: title.into(),
++            subtitle: "Prof. Weber".into(),
++            thumbnail: None,
++            badge: Some("48:12".into()),
++            checked: false,
++        }
++    }
++
++    #[test]
++    fn escaping() {
++        assert_eq!(esc("<a href=\"x\">&'</a>"), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;&lt;/a&gt;");
++    }
++
++    #[test]
++    fn titles_cannot_inject_markup() {
++        let evil = [item("<script>alert(1)</script>\"onmouseover=\"x")];
++        let html = select_page(&view(&evil, &[]));
++        assert!(!html.contains("<script>alert"));
++        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
++        assert!(!html.contains("\"onmouseover=\""));
++    }
++
++    #[test]
++    fn thumbnail_url_is_escaped() {
++        let mut i = item("x");
++        i.thumbnail = Some("https://a/b.jpg');}</style><script>1</script>".into());
++        let html = select_page(&view(&[i], &[]));
++        assert!(!html.contains("</style><script>1"));
++    }
++
++    #[test]
++    fn single_selection_uses_radio() {
++        let items = [item("a")];
++        let mut v = view(&items, &[]);
++        v.accept_multiple = false;
++        let html = select_page(&v);
++        assert!(html.contains("type=\"radio\""));
++        assert!(!html.contains("type=\"checkbox\""));
++        assert!(html.contains("nur eine Auswahl"));
++    }
++
++    #[test]
++    fn empty_state_and_carried() {
++        let carried = vec!["video:abc".to_string(), "series:def".to_string()];
++        let html = select_page(&view(&[], &carried));
++        assert!(html.contains("Keine passenden Inhalte"));
++        assert!(html.contains("+ 2 weitere ausgewählt"));
++        assert!(html.contains("name=\"carried\" value=\"video:abc\""));
++    }
++
++    #[test]
++    fn language_choice() {
++        assert_eq!(Lang::from_accept_language(Some("de-CH,de;q=0.9,en;q=0.8")), Lang::De);
++        assert_eq!(Lang::from_accept_language(Some("en-US,de;q=0.5")), Lang::En);
++        assert_eq!(Lang::from_accept_language(None), Lang::En);
++        assert_eq!(Lang::from_accept_language(Some("fr")), Lang::En);
++    }
++
++    #[test]
++    fn error_codes_are_translated() {
++        let de = error_page(Lang::De, "Videoportal", "session_expired");
++        assert!(de.contains("abgelaufen") && !de.contains("session_expired"));
++        let en = error_page(Lang::En, "Videoportal", "launch_rejected");
++        assert!(en.contains("could not be verified"));
++        assert!(error_page(Lang::En, "x", "custom <b>").contains("custom &lt;b&gt;"));
++    }
++
++    #[test]
++    fn auto_post_escapes_values() {
++        let html = auto_post_page(Lang::En, "https://lms.example/return?a=1&b=2", &[("JWT", "a.b\"><x")]);
++        assert!(html.contains("action=\"https://lms.example/return?a=1&amp;b=2\""));
++        assert!(html.contains("value=\"a.b&quot;&gt;&lt;x\""));
++        assert!(html.contains("submit()"));
++    }
++
++    #[test]
++    fn kind_parsing() {
++        for k in [Kind::Video, Kind::Series, Kind::Playlist] {
++            assert_eq!(Kind::parse(k.key()), Some(k));
++        }
++        assert_eq!(Kind::parse("event"), None);
++    }
++}
+diff --git a/backend/src/auth/lti/platform.rs b/backend/src/auth/lti/platform.rs
+new file mode 100644
+index 00000000..d49a4c9c
+--- /dev/null
++++ b/backend/src/auth/lti/platform.rs
+@@ -0,0 +1,162 @@
++//! Looking up registered platforms (config file first, then the database) and
++//! fetching their signing keys.
++
++use std::{collections::HashMap, sync::Mutex, time::{Duration, Instant}};
++
++use hyper::Request;
++use once_cell::sync::Lazy;
++use serde_json::Value;
++
++use crate::{http::Context, prelude::*, util::{download_body, ByteBody}};
++use super::{
++    config::UsernameSource,
++    keys::{parse_jwks, PlatformKey},
++};
++
++
++/// A registered LMS.
++#[derive(Debug, Clone)]
++pub(crate) struct Platform {
++    pub(crate) issuer: String,
++    pub(crate) client_id: String,
++    /// Empty = any deployment.
++    pub(crate) deployment_ids: Vec<String>,
++    pub(crate) auth_login_url: String,
++    pub(crate) keyset_url: String,
++    pub(crate) token_url: Option<String>,
++    pub(crate) username_source: Option<UsernameSource>,
++    pub(crate) name: Option<String>,
++}
++
++/// Finds a platform by issuer and (if known) client id. The login request of
++/// some platforms has no `client_id`; then the issuer has to be unambiguous.
++pub(crate) async fn find(
++    ctx: &Context,
++    issuer: &str,
++    client_id: Option<&str>,
++) -> Result<Option<Platform>> {
++    let from_config = ctx.config.auth.lti.platforms.iter()
++        .filter(|p| p.issuer == issuer && client_id.map_or(true, |c| p.client_id == c))
++        .map(|p| Platform {
++            issuer: p.issuer.clone(),
++            client_id: p.client_id.clone(),
++            deployment_ids: p.all_deployment_ids(),
++            auth_login_url: p.auth_login_url.clone(),
++            keyset_url: p.keyset_url.clone(),
++            token_url: p.token_url.clone(),
++            username_source: p.username_source,
++            name: p.name.clone(),
++        })
++        .collect::<Vec<_>>();
++    if from_config.len() == 1 {
++        return Ok(from_config.into_iter().next());
++    }
++    if from_config.len() > 1 {
++        warn!("LTI: issuer '{issuer}' is configured several times and the login request \
++            has no client_id; refusing to guess");
++        return Ok(None);
++    }
++
++    let db = ctx.db_pool.get().await?;
++    let rows = db.query(
++        "select issuer, client_id, deployment_ids, auth_login_url, keyset_url, token_url, name \
++            from lti_platforms \
++            where issuer = $1 and ($2::text is null or client_id = $2)",
++        &[&issuer, &client_id],
++    ).await?;
++    if rows.len() != 1 {
++        return Ok(None);
++    }
++    let row = &rows[0];
++    Ok(Some(Platform {
++        issuer: row.get(0),
++        client_id: row.get(1),
++        deployment_ids: row.get(2),
++        auth_login_url: row.get(3),
++        keyset_url: row.get(4),
++        token_url: row.get(5),
++        username_source: None,
++        name: row.get(6),
++    }))
++}
++
++
++// ===== Keyset cache =========================================================
++
++const KEYSET_TTL: Duration = Duration::from_secs(60 * 60);
++/// Minimum time between two forced refetches of the same keyset. Without this,
++/// anyone could make Tobira hammer the LMS by sending tokens with random `kid`s.
++const REFETCH_COOLDOWN: Duration = Duration::from_secs(30);
++
++struct Cached {
++    keys: Vec<PlatformKey>,
++    fetched: Instant,
++}
++
++static KEYSETS: Lazy<Mutex<HashMap<String, Cached>>> = Lazy::new(Default::default);
++
++/// Returns the platform's keys. With `force`, a refetch is attempted (rate
++/// limited) so that key rotation does not break launches for an hour.
++pub(crate) async fn keys(ctx: &Context, platform: &Platform, force: bool) -> Result<Vec<PlatformKey>> {
++    {
++        let cache = KEYSETS.lock().unwrap();
++        if let Some(c) = cache.get(&platform.keyset_url) {
++            let age = c.fetched.elapsed();
++            let fresh = age < KEYSET_TTL;
++            if (fresh && !force) || (force && age < REFETCH_COOLDOWN) {
++                return Ok(c.keys.clone());
++            }
++        }
++    }
++
++    let body = get_json(ctx, &platform.keyset_url, None).await
++        .with_context(|| format!("failed to fetch LTI keyset from {}", platform.keyset_url))?;
++    let keys = parse_jwks(&body);
++    if keys.is_empty() {
++        bail!("keyset at {} contains no usable RSA signing keys", platform.keyset_url);
++    }
++
++    KEYSETS.lock().unwrap().insert(
++        platform.keyset_url.clone(),
++        Cached { keys: keys.clone(), fetched: Instant::now() },
++    );
++    Ok(keys)
++}
++
++
++// ===== Small HTTP helpers ===================================================
++
++/// Maximum size of a response we are willing to parse from a platform.
++const MAX_BODY: usize = 4 * 1024 * 1024;
++
++pub(crate) struct HttpReply {
++    pub(crate) status: hyper::StatusCode,
++    pub(crate) headers: hyper::HeaderMap,
++    pub(crate) body: Vec<u8>,
++}
++
++pub(crate) async fn http_send(ctx: &Context, req: Request<ByteBody>) -> Result<HttpReply> {
++    let fut = ctx.http_client.request(req);
++    let res = tokio::time::timeout(Duration::from_secs(15), fut).await
++        .context("request timed out")?
++        .context("request failed")?;
++    let (parts, body) = res.into_parts();
++    let body = tokio::time::timeout(Duration::from_secs(15), download_body(body)).await
++        .context("download timed out")??;
++    if body.len() > MAX_BODY {
++        bail!("response is too large ({} bytes)", body.len());
++    }
++    Ok(HttpReply { status: parts.status, headers: parts.headers, body: body.to_vec() })
++}
++
++pub(crate) async fn get_json(ctx: &Context, url: &str, bearer: Option<&str>) -> Result<Value> {
++    let mut req = Request::get(url).header("accept", "application/json");
++    if let Some(token) = bearer {
++        req = req.header("authorization", format!("Bearer {token}"));
++    }
++    let reply = http_send(ctx, req.body(ByteBody::empty())?).await?;
++    if !reply.status.is_success() {
++        bail!("{url} replied with status {}", reply.status);
++    }
++    serde_json::from_slice(&reply.body).context("response is not valid JSON")
++}
+diff --git a/backend/src/auth/lti/register.rs b/backend/src/auth/lti/register.rs
+new file mode 100644
+index 00000000..aa5a9c55
+--- /dev/null
++++ b/backend/src/auth/lti/register.rs
+@@ -0,0 +1,203 @@
++//! LTI Dynamic Registration and the tool configuration JSON.
++//!
++//! With dynamic registration an administrator pastes one URL into the LMS
++//! ("Moodle: Site administration > Plugins > External tool > Manage tools").
++//! The LMS calls it with `openid_configuration` and `registration_token`;
++//! Tobira reads the platform's configuration, registers itself and stores the
++//! result in `lti_platforms`.
++
++use hyper::{body::Incoming, Request, StatusCode};
++use secrecy::ExposeSecret;
++use serde_json::{json, Value};
++
++use crate::{http::Context, http::Response, prelude::*, util::ByteBody};
++use super::{
++    config::RegistrationMode,
++    html_response, lang_of, params,
++    pages,
++    platform::{get_json, http_send},
++    urls, LtiError,
++};
++
++/// The tool description. Also served at `/~lti/config` for platforms that are
++/// configured manually from a JSON file (e.g. Canvas "Paste JSON").
++pub(super) fn tool_config(ctx: &Context) -> Value {
++    let cfg = &ctx.config.auth.lti;
++    let base = cfg.base();
++    let domain = urls::origin_of(&base)
++        .map(|o| o.split_once("://").map_or(o.clone(), |(_, h)| h.to_string()))
++        .unwrap_or_default();
++
++    json!({
++        "title": cfg.tool_name,
++        "description": cfg.tool_description,
++        "oidc_initiation_url": urls::join(&base, "/~lti/login"),
++        "target_link_uri": urls::join(&base, "/"),
++        "redirect_uris": [urls::join(&base, "/~lti/launch")],
++        "public_jwk_url": urls::join(&base, "/~lti/jwks"),
++        "custom_fields": custom_parameters(ctx),
++        "extensions": [{
++            "domain": domain,
++            "platform": "canvas.instructure.com",
++            "privacy_level": "public",
++            "settings": {
++                "placements": [
++                    {
++                        "placement": "editor_button",
++                        "message_type": "LtiDeepLinkingRequest",
++                        "target_link_uri": urls::join(&base, "/"),
++                    },
++                    {
++                        "placement": "link_selection",
++                        "message_type": "LtiDeepLinkingRequest",
++                        "target_link_uri": urls::join(&base, "/"),
++                    },
++                    {
++                        "placement": "course_navigation",
++                        "message_type": "LtiResourceLinkRequest",
++                        "target_link_uri": urls::join(&base, "/"),
++                    },
++                ],
++            },
++        }],
++    })
++}
++
++/// Custom parameters sent with every launch. The default makes Moodle (and
++/// others) send the login name, which is what Opencast uses.
++fn custom_parameters(ctx: &Context) -> Value {
++    let cfg = &ctx.config.auth.lti;
++    match &cfg.dynamic_registration.custom_parameters {
++        Some(map) => json!(map),
++        None => json!({ (cfg.username_custom_param.clone()): "$User.username" }),
++    }
++}
++
++/// `GET /~lti/register?openid_configuration=...&registration_token=...&token=...`
++pub(super) async fn handle(req: Request<Incoming>, ctx: &Context) -> Result<Response, LtiError> {
++    let lang = lang_of(req.headers());
++    let cfg = &ctx.config.auth.lti;
++    let p = params(req).await?;
++
++    if cfg.dynamic_registration.mode == RegistrationMode::Off {
++        return Err(LtiError::NotFound);
++    }
++    // The shared secret keeps strangers from registering platforms.
++    let given = p.get("token").map(String::as_str).unwrap_or("");
++    let expected = cfg.dynamic_registration.token.as_ref().map(|t| t.expose_secret()).unwrap_or("");
++    if expected.is_empty() || !constant_time_eq(given.as_bytes(), expected.as_bytes()) {
++        return Err(LtiError::Rejected("dynamic registration with wrong token".into()));
++    }
++
++    let config_url = p.get("openid_configuration").ok_or(LtiError::BadRequest("bad_request"))?;
++    if !urls::is_https_or_local(config_url) {
++        return Err(LtiError::BadRequest("bad_request"));
++    }
++    let registration_token = p.get("registration_token");
++
++    let platform_config = get_json(ctx, config_url, None).await
++        .map_err(|e| LtiError::Internal(e.context("fetching openid configuration")))?;
++    let get = |k: &str| platform_config.get(k).and_then(|v| v.as_str()).map(String::from);
++
++    // Per spec, the issuer in the configuration must be where we got it from.
++    let issuer = get("issuer").ok_or(LtiError::Rejected("no issuer in configuration".into()))?;
++    let registration_endpoint = get("registration_endpoint")
++        .ok_or(LtiError::Rejected("no registration_endpoint".into()))?;
++    let auth_endpoint = get("authorization_endpoint")
++        .ok_or(LtiError::Rejected("no authorization_endpoint".into()))?;
++    let jwks_uri = get("jwks_uri").ok_or(LtiError::Rejected("no jwks_uri".into()))?;
++    let token_endpoint = get("token_endpoint");
++    for u in [&registration_endpoint, &auth_endpoint, &jwks_uri] {
++        if !urls::is_https_or_local(u) {
++            return Err(LtiError::Rejected("platform configuration contains insecure URLs".into()));
++        }
++    }
++    if urls::origin_of(config_url) != urls::origin_of(&issuer) {
++        return Err(LtiError::Rejected("issuer does not match the configuration URL".into()));
++    }
++
++    let base = cfg.base();
++    let lti_tool_config = {
++        let tool = tool_config(ctx);
++        json!({
++            "domain": tool["extensions"][0]["domain"],
++            "description": cfg.tool_description,
++            "target_link_uri": urls::join(&base, "/"),
++            "custom_parameters": custom_parameters(ctx),
++            "claims": ["iss", "sub", "name", "given_name", "family_name", "email", "preferred_username"],
++            "messages": [
++                { "type": "LtiDeepLinkingRequest", "target_link_uri": urls::join(&base, "/"),
++                  "placements": ["ContentArea", "RichTextEditor"] },
++                { "type": "LtiResourceLinkRequest", "target_link_uri": urls::join(&base, "/") },
++            ],
++        })
++    };
++    let mut scope = String::new();
++    if cfg.nrps.enabled {
++        scope.push_str("https://purl.imsglobal.org/spec/lti-nrps/scope/contextmembership.readonly");
++    }
++    let registration = json!({
++        "application_type": "web",
++        "response_types": ["id_token"],
++        "grant_types": ["implicit", "client_credentials"],
++        "initiate_login_uri": urls::join(&base, "/~lti/login"),
++        "redirect_uris": [urls::join(&base, "/~lti/launch")],
++        "client_name": cfg.tool_name,
++        "jwks_uri": urls::join(&base, "/~lti/jwks"),
++        "logo_uri": urls::join(&base, "/~assets/logo-small.svg"),
++        "token_endpoint_auth_method": "private_key_jwt",
++        "scope": scope,
++        "https://purl.imsglobal.org/spec/lti-tool-configuration": lti_tool_config,
++    });
++
++    let mut req = Request::post(&registration_endpoint)
++        .header("content-type", "application/json")
++        .header("accept", "application/json");
++    if let Some(t) = registration_token {
++        req = req.header("authorization", format!("Bearer {t}"));
++    }
++    let reply = http_send(ctx, req.body(ByteBody::from(registration.to_string()))
++        .map_err(|e| LtiError::Internal(e.into()))?).await
++        .map_err(|e| LtiError::Internal(e.context("registering at platform")))?;
++    if !reply.status.is_success() {
++        return Err(LtiError::Rejected(format!(
++            "platform refused registration with {}: {}", reply.status,
++            String::from_utf8_lossy(&reply.body).chars().take(300).collect::<String>(),
++        )));
++    }
++    let answer: Value = serde_json::from_slice(&reply.body).map_err(|e| LtiError::Internal(e.into()))?;
++    let client_id = answer.get("client_id").and_then(|v| v.as_str())
++        .ok_or_else(|| LtiError::Rejected("registration answer has no client_id".into()))?;
++    let deployment_id = answer
++        .get("https://purl.imsglobal.org/spec/lti-tool-configuration")
++        .and_then(|c| c.get("deployment_id"))
++        .and_then(|v| v.as_str());
++    let deployments: Vec<String> = deployment_id.into_iter().map(String::from).collect();
++
++    let name = platform_config.get("https://purl.imsglobal.org/spec/lti-platform-configuration")
++        .and_then(|c| c.get("product_family_code"))
++        .and_then(|v| v.as_str())
++        .map(String::from);
++
++    let db = ctx.db_pool.get().await?;
++    db.execute(
++        "insert into lti_platforms (issuer, client_id, deployment_ids, auth_login_url, keyset_url, token_url, name) \
++            values ($1, $2, $3, $4, $5, $6, $7) \
++            on conflict (issuer, client_id) do update set \
++                deployment_ids = excluded.deployment_ids, auth_login_url = excluded.auth_login_url, \
++                keyset_url = excluded.keyset_url, token_url = excluded.token_url, name = excluded.name",
++        &[&issuer, &client_id, &deployments, &auth_endpoint, &jwks_uri, &token_endpoint, &name],
++    ).await?;
++    info!("LTI: registered platform '{issuer}' (client_id '{client_id}') via dynamic registration");
++
++    // Tell the platform's window that we are done (IMS spec section 3.5).
++    let site = ctx.config.general.site_title.default();
++    Ok(html_response(StatusCode::OK, pages::registration_done_page(lang, site)))
++}
++
++fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
++    if a.len() != b.len() {
++        return false;
++    }
++    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
++}
+diff --git a/backend/src/auth/lti/roles.rs b/backend/src/auth/lti/roles.rs
+new file mode 100644
+index 00000000..cf808dc4
+--- /dev/null
++++ b/backend/src/auth/lti/roles.rs
+@@ -0,0 +1,277 @@
++//! Translation of LTI role URIs into Tobira/Opencast role names.
++//!
++//! LTI platforms describe a user's role with long URIs like
++//! `http://purl.imsglobal.org/vocab/lis/v2/membership#Instructor`. Opencast and
++//! Tobira work with plain role strings (`ROLE_...`). This module contains the
++//! (pure) mapping logic so it can be tested in isolation.
++
++use std::collections::BTreeSet;
++
++/// The LTI roles Tobira distinguishes. Everything else ends up in `Other`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
++pub(crate) enum LtiRole {
++    Learner,
++    Instructor,
++    TeachingAssistant,
++    ContentDeveloper,
++    Mentor,
++    Administrator,
++    Other,
++}
++
++impl LtiRole {
++    /// Upper case name used when building role strings.
++    pub(crate) fn upper(self) -> &'static str {
++        match self {
++            LtiRole::Learner => "LEARNER",
++            LtiRole::Instructor => "INSTRUCTOR",
++            LtiRole::TeachingAssistant => "TEACHING_ASSISTANT",
++            LtiRole::ContentDeveloper => "CONTENT_DEVELOPER",
++            LtiRole::Mentor => "MENTOR",
++            LtiRole::Administrator => "ADMINISTRATOR",
++            LtiRole::Other => "OTHER",
++        }
++    }
++
++    /// Teaching staff: roles that may pick content for a course.
++    pub(crate) fn is_teaching(self) -> bool {
++        matches!(
++            self,
++            LtiRole::Instructor | LtiRole::TeachingAssistant
++                | LtiRole::ContentDeveloper | LtiRole::Administrator
++        )
++    }
++}
++
++/// Maps one role claim entry to an [`LtiRole`]. Understands the full URIs of
++/// LTI 1.3 (context, institution and system roles, including sub-roles) as well
++/// as the bare short names that LTI 1.1 platforms (and some 1.3 ones) send.
++pub(crate) fn normalize(role: &str) -> LtiRole {
++    let role = role.trim();
++    let (path, fragment) = match role.rsplit_once('#') {
++        Some((path, fragment)) => (path, fragment),
++        None => ("", role),
++    };
++
++    // A sub-role looks like `.../membership/Instructor#TeachingAssistant`.
++    // TeachingAssistant is the only sub-role we treat specially; every other
++    // sub-role is handled by looking at the principal role in the path.
++    if fragment.eq_ignore_ascii_case("TeachingAssistant") {
++        return LtiRole::TeachingAssistant;
++    }
++
++    let name = if path.contains("/membership/") {
++        // Sub-role of another role: the principal role is the last path segment.
++        path.rsplit('/').next().unwrap_or(fragment)
++    } else {
++        fragment
++    };
++
++    match name.to_ascii_lowercase().as_str() {
++        "learner" | "student" => LtiRole::Learner,
++        "instructor" | "teacher" | "faculty" | "lecturer" => LtiRole::Instructor,
++        "teachingassistant" => LtiRole::TeachingAssistant,
++        "contentdeveloper" => LtiRole::ContentDeveloper,
++        "mentor" => LtiRole::Mentor,
++        "administrator" | "admin" | "sysadmin" => LtiRole::Administrator,
++        _ => LtiRole::Other,
++    }
++}
++
++/// The set of distinct roles in a role claim.
++pub(crate) fn normalize_all(roles: &[String]) -> BTreeSet<LtiRole> {
++    roles.iter().map(|r| normalize(r)).collect()
++}
++
++/// Configuration for [`role_names`]. All fields are plain data on purpose.
++#[derive(Debug, Clone, Default)]
++pub(crate) struct RoleMapping {
++    /// Prefix for generated roles, e.g. `ROLE_LTI_`.
++    pub(crate) prefix: String,
++    /// Extra roles granted to every instructor-class user (e.g. `ROLE_STUDIO`).
++    pub(crate) instructor_extra: Vec<String>,
++    /// Extra roles granted to every learner.
++    pub(crate) learner_extra: Vec<String>,
++    /// Extra roles granted to LTI administrators.
++    pub(crate) administrator_extra: Vec<String>,
++    /// Also add per-course roles like `ROLE_LTI_COURSE_<id>_LEARNER`.
++    pub(crate) course_roles: bool,
++}
++
++/// Replaces everything that is not `[A-Za-z0-9_-]` by `_`, so that arbitrary
++/// platform-supplied context ids can be used inside a role name.
++pub(crate) fn sanitize_for_role(input: &str) -> String {
++    input
++        .chars()
++        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
++        .collect()
++}
++
++/// Builds the set of role strings for a launch.
++///
++/// For each LTI role the user holds, `<prefix><ROLE>` is added (so
++/// `ROLE_LTI_INSTRUCTOR`, `ROLE_LTI_LEARNER`, ...), plus the configured extra
++/// roles, plus optionally `<prefix>COURSE_<context>_<ROLE>` and
++/// `<prefix>COURSE_<context>` for the course the launch came from.
++pub(crate) fn role_names(
++    lti_roles: &[String],
++    context_id: Option<&str>,
++    mapping: &RoleMapping,
++) -> BTreeSet<String> {
++    let mut out = BTreeSet::new();
++    let ctx = context_id
++        .filter(|c| !c.is_empty())
++        .map(sanitize_for_role);
++
++    for role in normalize_all(lti_roles) {
++        if role == LtiRole::Other {
++            continue;
++        }
++
++        out.insert(format!("{}{}", mapping.prefix, role.upper()));
++        match role {
++            LtiRole::Learner => out.extend(mapping.learner_extra.iter().cloned()),
++            LtiRole::Administrator => out.extend(mapping.administrator_extra.iter().cloned()),
++            r if r.is_teaching() => out.extend(mapping.instructor_extra.iter().cloned()),
++            _ => {}
++        }
++
++        if mapping.course_roles {
++            if let Some(ctx) = &ctx {
++                out.insert(format!("{}COURSE_{}_{}", mapping.prefix, ctx, role.upper()));
++            }
++        }
++    }
++
++    if mapping.course_roles {
++        if let Some(ctx) = &ctx {
++            if !out.is_empty() {
++                out.insert(format!("{}COURSE_{}", mapping.prefix, ctx));
++            }
++        }
++    }
++
++    out
++}
++
++/// Whether any role in the claim belongs to teaching staff.
++pub(crate) fn any_teaching(lti_roles: &[String]) -> bool {
++    normalize_all(lti_roles).into_iter().any(LtiRole::is_teaching)
++}
++
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn s(v: &[&str]) -> Vec<String> {
++        v.iter().map(|s| s.to_string()).collect()
++    }
++
++    #[test]
++    fn full_uris() {
++        assert_eq!(
++            normalize("http://purl.imsglobal.org/vocab/lis/v2/membership#Instructor"),
++            LtiRole::Instructor,
++        );
++        assert_eq!(
++            normalize("http://purl.imsglobal.org/vocab/lis/v2/membership#Learner"),
++            LtiRole::Learner,
++        );
++        assert_eq!(
++            normalize("http://purl.imsglobal.org/vocab/lis/v2/institution/person#Administrator"),
++            LtiRole::Administrator,
++        );
++        assert_eq!(
++            normalize("http://purl.imsglobal.org/vocab/lis/v2/system/person#Administrator"),
++            LtiRole::Administrator,
++        );
++    }
++
++    #[test]
++    fn sub_roles() {
++        assert_eq!(
++            normalize("http://purl.imsglobal.org/vocab/lis/v2/membership/Instructor#TeachingAssistant"),
++            LtiRole::TeachingAssistant,
++        );
++        assert_eq!(
++            normalize("http://purl.imsglobal.org/vocab/lis/v2/membership/Instructor#Lecturer"),
++            LtiRole::Instructor,
++        );
++        assert_eq!(
++            normalize("http://purl.imsglobal.org/vocab/lis/v2/membership/Learner#Learner"),
++            LtiRole::Learner,
++        );
++    }
++
++    #[test]
++    fn short_names_and_unknown() {
++        assert_eq!(normalize("Instructor"), LtiRole::Instructor);
++        assert_eq!(normalize("learner"), LtiRole::Learner);
++        assert_eq!(normalize(" Student "), LtiRole::Learner);
++        assert_eq!(normalize("Observer"), LtiRole::Other);
++        assert_eq!(normalize(""), LtiRole::Other);
++        assert_eq!(
++            normalize("http://purl.imsglobal.org/vocab/lis/v2/institution/person#Student"),
++            LtiRole::Learner,
++        );
++    }
++
++    #[test]
++    fn mapping_basic() {
++        let mapping = RoleMapping {
++            prefix: "ROLE_LTI_".into(),
++            instructor_extra: s(&["ROLE_STUDIO"]),
++            learner_extra: vec![],
++            administrator_extra: vec![],
++            course_roles: false,
++        };
++        let roles = role_names(
++            &s(&["http://purl.imsglobal.org/vocab/lis/v2/membership#Instructor"]),
++            Some("kurs-1"),
++            &mapping,
++        );
++        assert_eq!(
++            roles.into_iter().collect::<Vec<_>>(),
++            vec!["ROLE_LTI_INSTRUCTOR".to_string(), "ROLE_STUDIO".to_string()],
++        );
++    }
++
++    #[test]
++    fn mapping_course_roles() {
++        let mapping = RoleMapping {
++            prefix: "ROLE_LTI_".into(),
++            course_roles: true,
++            ..Default::default()
++        };
++        let roles = role_names(
++            &s(&["http://purl.imsglobal.org/vocab/lis/v2/membership#Learner"]),
++            Some("WS 24/25: Analysis I"),
++            &mapping,
++        );
++        assert!(roles.contains("ROLE_LTI_LEARNER"));
++        assert!(roles.contains("ROLE_LTI_COURSE_WS_24_25__Analysis_I_LEARNER"));
++        assert!(roles.contains("ROLE_LTI_COURSE_WS_24_25__Analysis_I"));
++    }
++
++    #[test]
++    fn unknown_roles_grant_nothing() {
++        let mapping = RoleMapping { prefix: "ROLE_LTI_".into(), course_roles: true, ..Default::default() };
++        assert!(role_names(&s(&["Observer"]), Some("x"), &mapping).is_empty());
++        assert!(role_names(&[], Some("x"), &mapping).is_empty());
++    }
++
++    #[test]
++    fn teaching_detection() {
++        assert!(any_teaching(&s(&["http://purl.imsglobal.org/vocab/lis/v2/membership#Instructor"])));
++        assert!(any_teaching(&s(&["http://purl.imsglobal.org/vocab/lis/v2/membership#ContentDeveloper"])));
++        assert!(!any_teaching(&s(&["http://purl.imsglobal.org/vocab/lis/v2/membership#Learner"])));
++        assert!(!any_teaching(&[]));
++    }
++
++    #[test]
++    fn role_name_sanitizing_blocks_injection() {
++        assert_eq!(sanitize_for_role("a b,c;ROLE_ADMIN"), "a_b_c_ROLE_ADMIN");
++        assert_eq!(sanitize_for_role("äö"), "__");
++    }
++}
+diff --git a/backend/src/auth/lti/urls.rs b/backend/src/auth/lti/urls.rs
+new file mode 100644
+index 00000000..940104da
+--- /dev/null
++++ b/backend/src/auth/lti/urls.rs
+@@ -0,0 +1,271 @@
++//! URL helpers: redirect-target validation, query strings and `Link` headers.
++//!
++//! Written against `std` only and unit tested. The redirect check matters for
++//! security: a launch must never be able to bounce a user to another site.
++
++/// Percent-encodes everything except the RFC 3986 unreserved characters.
++pub(crate) fn percent_encode(input: &str) -> String {
++    let mut out = String::with_capacity(input.len());
++    for b in input.bytes() {
++        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
++            out.push(b as char);
++        } else {
++            out.push_str(&format!("%{:02X}", b));
++        }
++    }
++    out
++}
++
++/// Decodes `%XX` escapes (and `+` as space, as in form encoding). Invalid
++/// escapes are kept literally; invalid UTF-8 is replaced.
++pub(crate) fn percent_decode(input: &str) -> String {
++    let bytes = input.as_bytes();
++    let mut out = Vec::with_capacity(bytes.len());
++    let mut i = 0;
++    while i < bytes.len() {
++        match bytes[i] {
++            b'+' => out.push(b' '),
++            b'%' if i + 2 < bytes.len() && hex_val(bytes[i + 1]).is_some() && hex_val(bytes[i + 2]).is_some() => {
++                out.push(hex_val(bytes[i + 1]).unwrap() * 16 + hex_val(bytes[i + 2]).unwrap());
++                i += 2;
++            }
++            b => out.push(b),
++        }
++        i += 1;
++    }
++    String::from_utf8_lossy(&out).into_owned()
++}
++
++fn hex_val(b: u8) -> Option<u8> {
++    match b {
++        b'0'..=b'9' => Some(b - b'0'),
++        b'a'..=b'f' => Some(b - b'a' + 10),
++        b'A'..=b'F' => Some(b - b'A' + 10),
++        _ => None,
++    }
++}
++
++/// Builds `a=1&b=2` with proper escaping.
++pub(crate) fn build_query(params: &[(&str, &str)]) -> String {
++    params
++        .iter()
++        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
++        .collect::<Vec<_>>()
++        .join("&")
++}
++
++/// Returns the (decoded) value of the first query parameter with that name.
++/// `url` may be a full URL, a path with query or just a query string.
++pub(crate) fn query_param(url: &str, name: &str) -> Option<String> {
++    let query = match url.split_once('?') {
++        Some((_, q)) => q,
++        None => return None,
++    };
++    let query = query.split('#').next().unwrap_or("");
++    query
++        .split('&')
++        .filter_map(|pair| pair.split_once('=').or(Some((pair, ""))))
++        .find(|(k, _)| percent_decode(k) == name)
++        .map(|(_, v)| percent_decode(v))
++}
++
++/// Splits an absolute `http(s)` URL into `(scheme, authority, path_and_query)`.
++fn split_absolute(url: &str) -> Option<(&str, &str, &str)> {
++    let (scheme, rest) = url.split_once("://")?;
++    if scheme != "http" && scheme != "https" {
++        return None;
++    }
++    let end = rest.find(|c| c == '/' || c == '?' || c == '#').unwrap_or(rest.len());
++    let (authority, tail) = rest.split_at(end);
++    if authority.is_empty() || authority.contains('@') {
++        return None;
++    }
++    Some((scheme, authority, tail))
++}
++
++/// The origin (`scheme://host[:port]`, lower-cased) of an absolute URL.
++pub(crate) fn origin_of(url: &str) -> Option<String> {
++    let (scheme, authority, _) = split_absolute(url)?;
++    Some(format!("{}://{}", scheme, authority).to_ascii_lowercase())
++}
++
++/// Decides where a launch may redirect to. Accepts
++///
++/// - a URL on exactly the same origin as `public_url` (returns its path and
++///   query), or
++/// - a path starting with a single `/`.
++///
++/// Everything else (other hosts, `//evil.example`, `javascript:`, backslash
++/// tricks, control characters) yields `None`, and the caller falls back to `/`.
++pub(crate) fn safe_target(target: &str, public_url: &str) -> Option<String> {
++    if target.chars().any(|c| c.is_control() || c == '\\') {
++        return None;
++    }
++
++    if target.starts_with('/') {
++        if target.starts_with("//") {
++            return None;
++        }
++        return Some(target.to_string());
++    }
++
++    let (_, _, tail) = split_absolute(target)?;
++    if origin_of(target)? != origin_of(public_url)? {
++        return None;
++    }
++    let tail = if tail.is_empty() || tail.starts_with('?') { format!("/{tail}") } else { tail.to_string() };
++    if tail.starts_with("//") {
++        return None;
++    }
++    Some(tail)
++}
++
++/// Finds the `rel="next"` target in an HTTP `Link` header (RFC 8288). Used to
++/// page through NRPS membership lists.
++pub(crate) fn link_next(header: &str) -> Option<String> {
++    // Entries are comma separated, but commas can also occur inside the `<...>`
++    // URL, so walk the string and split only outside of angle brackets.
++    let mut entries = Vec::new();
++    let mut depth = false;
++    let mut start = 0;
++    for (i, c) in header.char_indices() {
++        match c {
++            '<' => depth = true,
++            '>' => depth = false,
++            ',' if !depth => {
++                entries.push(&header[start..i]);
++                start = i + 1;
++            }
++            _ => {}
++        }
++    }
++    entries.push(&header[start..]);
++
++    for entry in entries {
++        let entry = entry.trim();
++        let Some(rest) = entry.strip_prefix('<') else { continue };
++        let Some((url, params)) = rest.split_once('>') else { continue };
++        let is_next = params.split(';').any(|p| {
++            let p = p.trim();
++            match p.split_once('=') {
++                Some((k, v)) if k.trim().eq_ignore_ascii_case("rel") => {
++                    v.trim().trim_matches('"').split_whitespace().any(|r| r.eq_ignore_ascii_case("next"))
++                }
++                _ => false,
++            }
++        });
++        if is_next {
++            return Some(url.to_string());
++        }
++    }
++    None
++}
++
++/// Joins a public base URL and a path, avoiding double slashes.
++pub(crate) fn join(base: &str, path: &str) -> String {
++    format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/'))
++}
++
++/// Checks for a plausible `https` URL (or `http` for local development hosts).
++pub(crate) fn is_https_or_local(url: &str) -> bool {
++    match split_absolute(url) {
++        Some(("https", _, _)) => true,
++        Some(("http", authority, _)) => {
++            let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
++            host == "localhost" || host == "127.0.0.1" || host == "[::1]"
++        }
++        _ => false,
++    }
++}
++
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const PUBLIC: &str = "https://video.example.org";
++
++    #[test]
++    fn encode_decode() {
++        assert_eq!(percent_encode("a b&c=d/é"), "a%20b%26c%3Dd%2F%C3%A9");
++        assert_eq!(percent_decode("a%20b%26c%3Dd%2F%C3%A9"), "a b&c=d/é");
++        assert_eq!(percent_decode("a+b"), "a b");
++        assert_eq!(percent_decode("100%"), "100%");
++        assert_eq!(percent_decode("%zz"), "%zz");
++    }
++
++    #[test]
++    fn query_building_and_reading() {
++        let q = build_query(&[("series", "a b"), ("x", "1&2")]);
++        assert_eq!(q, "series=a%20b&x=1%262");
++        let url = format!("https://t.example/~lti/launch?{q}#frag");
++        assert_eq!(query_param(&url, "series").as_deref(), Some("a b"));
++        assert_eq!(query_param(&url, "x").as_deref(), Some("1&2"));
++        assert_eq!(query_param(&url, "nope"), None);
++        assert_eq!(query_param("https://t.example/", "x"), None);
++        assert_eq!(query_param("/p?flag", "flag").as_deref(), Some(""));
++    }
++
++    #[test]
++    fn safe_targets_accepted() {
++        assert_eq!(safe_target("/", PUBLIC).as_deref(), Some("/"));
++        assert_eq!(safe_target("/!s/:abc?x=1", PUBLIC).as_deref(), Some("/!s/:abc?x=1"));
++        assert_eq!(safe_target("https://video.example.org/!v/:u", PUBLIC).as_deref(), Some("/!v/:u"));
++        assert_eq!(safe_target("https://VIDEO.example.org/a", PUBLIC).as_deref(), Some("/a"));
++        assert_eq!(safe_target("https://video.example.org", PUBLIC).as_deref(), Some("/"));
++        assert_eq!(safe_target("https://video.example.org?x=1", PUBLIC).as_deref(), Some("/?x=1"));
++    }
++
++    #[test]
++    fn open_redirects_rejected() {
++        for bad in [
++            "https://evil.example/",
++            "http://video.example.org/",
++            "https://video.example.org.evil.example/",
++            "https://video.example.org@evil.example/",
++            "https://evil.example\\@video.example.org/",
++            "//evil.example",
++            "///evil.example",
++            "/\\evil.example",
++            "javascript:alert(1)",
++            "https://video.example.org:8443/",
++            "https://video.example.org//evil.example",
++            "/a\r\nSet-Cookie: x=1",
++            "",
++            "relative/path",
++        ] {
++            assert_eq!(safe_target(bad, PUBLIC), None, "{bad:?} must be rejected");
++        }
++    }
++
++    #[test]
++    fn link_headers() {
++        assert_eq!(
++            link_next(r#"<https://lms.example/nrps?page=2>; rel="next""#).as_deref(),
++            Some("https://lms.example/nrps?page=2"),
++        );
++        assert_eq!(
++            link_next(r#"<https://a/?p=1>; rel="prev", <https://a/?p=3>; rel="next", <https://a/?p=9>; rel="last""#)
++                .as_deref(),
++            Some("https://a/?p=3"),
++        );
++        assert_eq!(link_next(r#"<https://a/?p=1>; rel="prev""#), None);
++        assert_eq!(link_next(r#"<https://a/?x=1,2>; rel=next"#).as_deref(), Some("https://a/?x=1,2"));
++        assert_eq!(link_next(r#"<https://a/>; rel="differences""#), None);
++        assert_eq!(link_next(""), None);
++    }
++
++    #[test]
++    fn joining() {
++        assert_eq!(join("https://a.example/", "/~lti/launch"), "https://a.example/~lti/launch");
++        assert_eq!(join("https://a.example", "~lti/launch"), "https://a.example/~lti/launch");
++    }
++
++    #[test]
++    fn https_check() {
++        assert!(is_https_or_local("https://moodle.example.org/mod/lti/auth.php"));
++        assert!(is_https_or_local("http://localhost:8000/x"));
++        assert!(!is_https_or_local("http://moodle.example.org/"));
++        assert!(!is_https_or_local("ftp://x/"));
++    }
++}
+diff --git a/backend/src/auth/mod.rs b/backend/src/auth/mod.rs
+index 09a8d0d1..5e6ee3a4 100644
+--- a/backend/src/auth/mod.rs
++++ b/backend/src/auth/mod.rs
+@@ -22,6 +22,7 @@ use crate::{
+ mod cache;
+ mod config;
+ mod handlers;
++pub(crate) mod lti;
+ mod session_id;
+ mod jwt;
+ 
+@@ -536,6 +537,15 @@ pub(crate) async fn db_maintenance(pool: &Pool, config: &AuthConfig) -> Result<N
+             Ok(0) => debug!("No outdated user sessions found in DB"),
+             Ok(num) => info!("Deleted {num} outdated user sessions from DB"),
+         }
++        // Remove abandoned LTI logins and hand-offs.
++        for table in ["lti_login_state", "lti_handoff"] {
++            let sql = format!(
++                "delete from {table} where extract(epoch from now() - created) > 3600"
++            );
++            if let Err(e) = db.execute(&sql, &[]).await {
++                error!("Error deleting outdated rows from {table}: {e}");
++            }
++        }
+         drop(db);
+ 
+         tokio::time::sleep(RUN_PERIOD).await;
+diff --git a/backend/src/db/migrations.rs b/backend/src/db/migrations.rs
+index fda049de..87a341f7 100644
+--- a/backend/src/db/migrations.rs
++++ b/backend/src/db/migrations.rs
+@@ -383,6 +383,6 @@ static MIGRATIONS: Lazy<BTreeMap<u64, Migration>> = include_migrations![
+     48: "user-session-timestamp-fix",
+     49: "bookmarks",
+     50: "group-permissions",
+-    // TODO: add this before adding another migration.
+-    // 51: "video-block-show-metadata-constraint",
++    51: "video-block-show-metadata-constraint",
++    52: "lti",
+ ];
+diff --git a/backend/src/db/migrations/52-lti.sql b/backend/src/db/migrations/52-lti.sql
+new file mode 100644
+index 00000000..219165ce
+--- /dev/null
++++ b/backend/src/db/migrations/52-lti.sql
+@@ -0,0 +1,78 @@
++-- Tables for the LTI 1.3 integration.
++--
++-- Platforms that are registered by hand live in the config file. Platforms that
++-- registered themselves via LTI Dynamic Registration are stored here.
++create table lti_platforms (
++    id bigint primary key generated always as identity,
++    issuer text not null,
++    client_id text not null,
++
++    -- Accepted deployment IDs. An empty list means "any deployment".
++    deployment_ids text[] not null default '{}',
++
++    auth_login_url text not null,
++    keyset_url text not null,
++
++    -- OAuth2 token endpoint of the platform; needed for NRPS.
++    token_url text,
++
++    name text,
++    created timestamp with time zone not null default now(),
++
++    constraint lti_platform_unique unique (issuer, client_id),
++    constraint lti_deployment_ids_no_null check (array_position(deployment_ids, null) is null)
++);
++
++-- Short-lived state of a login in progress (OIDC `state` and `nonce`). Rows are
++-- deleted when the launch arrives and cleaned up when they are old.
++create table lti_login_state (
++    state text primary key,
++    nonce text not null,
++    issuer text not null,
++    client_id text not null,
++    target_link_uri text,
++    created timestamp with time zone not null default now()
++);
++create index idx_lti_login_state_created on lti_login_state (created);
++
++-- One-time tokens for continuing a launch that happened inside an iframe in a
++-- new browser tab. The token is the primary key; the user data is only used to
++-- create a session once the token is redeemed.
++create table lti_handoff (
++    token text primary key,
++    username text not null,
++    display_name text not null,
++    email text,
++    roles text[] not null,
++    user_role text not null,
++    target text not null,
++    created timestamp with time zone not null default now()
++);
++create index idx_lti_handoff_created on lti_handoff (created);
++
++-- Courses (LTI "contexts") that Tobira has seen in launches.
++create table lti_contexts (
++    issuer text not null,
++    client_id text not null,
++    context_id text not null,
++    title text,
++    label text,
++    roster_fetched timestamp with time zone,
++    primary key (issuer, client_id, context_id)
++);
++
++-- Course roster as reported by NRPS.
++create table lti_members (
++    issuer text not null,
++    client_id text not null,
++    context_id text not null,
++    user_id text not null,
++    name text,
++    email text,
++    roles text[] not null,
++    status text not null default 'Active',
++    updated timestamp with time zone not null default now(),
++    primary key (issuer, client_id, context_id, user_id),
++    constraint lti_members_roles_no_null check (array_position(roles, null) is null)
++);
++create index idx_lti_members_user on lti_members (issuer, client_id, user_id);
+diff --git a/backend/src/http/handlers.rs b/backend/src/http/handlers.rs
+index d72d99c6..80bb5e3b 100644
+--- a/backend/src/http/handlers.rs
++++ b/backend/src/http/handlers.rs
+@@ -62,6 +62,14 @@ pub(super) async fn handle(req: Request<Incoming>, ctx: Arc<Context>) -> Respons
+             auth::handle_delete_session(req, &ctx).await
+         },
+ 
++        // LTI 1.3 endpoints (login, launch, Deep Linking, JWKS, ...). They
++        // accept GET and POST and check the method themselves.
++        path if path.starts_with("/~lti/") => {
++            register_req!(HttpReqCategory::Other);
++            let path = path.to_string();
++            auth::lti::handle(req, &ctx, &path).await
++        },
++
+         // From this point on, we only support GET and HEAD requests. All others
+         // will result in 404.
+         _ if method != Method::GET && method != Method::HEAD => {
+diff --git a/backend/src/http/mod.rs b/backend/src/http/mod.rs
+index 24d2b445..69fbb5b3 100644
+--- a/backend/src/http/mod.rs
++++ b/backend/src/http/mod.rs
+@@ -81,6 +81,8 @@ pub(crate) struct Context {
+     pub(crate) http_client: HttpsClient<ByteBody>,
+     pub(crate) uds_http_client: UdxHttpClient<ByteBody>,
+     pub(crate) oc_client: Arc<OcClient>,
++    /// `Some` if `auth.lti.enabled`.
++    pub(crate) lti: Option<Arc<auth::lti::Lti>>,
+ }
+ 
+ 
+@@ -105,6 +107,7 @@ pub(crate) async fn serve(
+         http_client: util::http_client().context("failed to create HTTP client")?,
+         uds_http_client: UdxHttpClient::unix(),
+         oc_client: Arc::new(OcClient::new(&config).context("Failed to create Opencast client")?),
++        lti: auth::lti::Lti::new(&config.auth.lti)?,
+         config: Arc::new(config),
+     });
+ 
+diff --git a/docs/docs/setup/auth/user/index.md b/docs/docs/setup/auth/user/index.md
+index 0c5e68f6..b60993de 100644
+--- a/docs/docs/setup/auth/user/index.md
++++ b/docs/docs/setup/auth/user/index.md
+@@ -30,7 +30,7 @@ You can chose between these options, configured as `auth.source`:
+ 
+ - **`"none"`**: all requests are unauthenticated. Not useful in practice, just a safe default.
+ - [**`"tobira-session"`**](./user/tobira-session): Tobira uses its own, built-in session management, checking a cookie against the database of known user sessions.
+-  There are multiple options to create these sessions (i.e. let users login).
++  There are multiple options to create these sessions (i.e. let users login), including [LTI 1.3](./user/lti) for Moodle, Canvas and other learning platforms.
+ - [**`"callback:..."`**](./user/callback): Tobira forwards the incoming request to a configured callback, the response of which specifies how the request is authenticated.
+ 
+ What to chose? `"tobira-session"` is likely the fastest (in terms of processing time) and easiest to set up, but comes with limitations:
+diff --git a/docs/docs/setup/auth/user/lti.md b/docs/docs/setup/auth/user/lti.md
+new file mode 100644
+index 00000000..e300e11a
+--- /dev/null
++++ b/docs/docs/setup/auth/user/lti.md
+@@ -0,0 +1,326 @@
++---
++sidebar_position: 3
++---
++
++# LTI 1.3 (Moodle, Canvas, ILIAS, ...)
++
++> ```toml
++> auth.source = "tobira-session"
++>
++> [auth.lti]
++> enabled = true
++> public_url = "https://video.example.org"
++> ```
++
++Tobira can act as an **LTI 1.3 tool** (LTI Advantage). Learning platforms such as Moodle, Canvas, ILIAS, Blackboard or Open edX can then:
++
++- **sign users in** to Tobira with one click (Single Sign-On from the course),
++- let teachers **pick videos, series or playlists** from Tobira while building a course (Deep Linking 2.0), which creates real course activities,
++- hand Tobira the **roles** of the user and the **course roster** (Names and Role Provisioning Services, NRPS), so content can be shared with "everybody in this course" without anyone maintaining groups by hand.
++
++It does **not** replace your normal login. Users who open Tobira directly use whatever you configured under `auth.session`. LTI only adds a second way in.
++
++:::caution
++LTI creates Tobira sessions, so it requires `auth.source = "tobira-session"`.
++Tobira refuses to start if LTI is enabled with another source.
++:::
++
++
++## How it works
++
++```
++ Teacher / student            Moodle                         Tobira
++        |  click activity       |                               |
++        |---------------------->|  GET /~lti/login (OIDC)       |
++        |                       |------------------------------>|
++        |                       |   redirect to /mod/lti/auth   |
++        |<----------------------+-------------------------------|
++        |  POST /~lti/launch (signed id_token, form_post)       |
++        |------------------------------------------------------>|
++        |   verify signature, nonce, deployment -> create session
++        |<------------------ 303 to /!s/:<series> --------------|
++```
++
++Tobira verifies the signature of every launch (RS256 only, against the key set of the platform), the issuer, audience, expiry, `nonce`, deployment and LTI version.
++The `state` and `nonce` of a login are stored in the database, used once and expire after ten minutes.
++
++| Endpoint | Purpose |
++| --- | --- |
++| `/~lti/login` | OIDC login initiation (GET or POST) |
++| `/~lti/launch` | Receives the signed launch (resource links and Deep Linking requests) |
++| `/~lti/jwks` | Public key set of the tool |
++| `/~lti/config` | Tool description as JSON (for platforms that import a tool configuration, e.g. Canvas) |
++| `/~lti/register` | Dynamic registration (optional, see below) |
++| `/~lti/deeplink` | The content picker used by Deep Linking |
++| `/~lti/enter` | Used when a launch from an iframe continues in a new tab |
++
++All of them are below `public_url`, so nothing besides your usual reverse proxy setup is needed.
++
++
++## Setup in four steps
++
++### 1. Generate a tool key
++
++Tobira signs messages to the platform (Deep Linking responses, NRPS requests) with an RSA key.
++
++```sh
++openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out /etc/tobira/lti-key.pem
++chown tobira /etc/tobira/lti-key.pem && chmod 600 /etc/tobira/lti-key.pem
++```
++
++Without `tool_key`, Tobira creates a fresh key on every start and logs a warning. That is fine for a first test, but all Deep Linking pages that are open during a restart stop working, and platforms that cache the key set will complain.
++Several Tobira instances behind a load balancer have to use the **same** key.
++
++### 2. Enable LTI
++
++```toml
++[auth]
++source = "tobira-session"
++
++[auth.lti]
++enabled = true
++public_url = "https://video.example.org"
++tool_key = "/etc/tobira/lti-key.pem"
++```
++
++Run `./tobira check` afterwards; it validates the LTI configuration as well.
++The database tables are created by the normal migration (`./tobira db migrate`).
++
++### 3. Register Tobira in your platform
++
++Either use [dynamic registration](#dynamic-registration) (recommended, fewest steps) or [configure it by hand](#manual-configuration-moodle).
++
++### 4. Make sure users have a usable name
++
++Tobira needs a username for every launch. With `username_source = "custom"` (the default), the platform has to send a custom parameter named `username`.
++Dynamic registration sets that up for Moodle (`username=$User.username`); when configuring by hand you add it yourself.
++Other platforms usually send `preferred_username`; set `username_source = "preferred-username"` for those.
++
++
++## Dynamic registration
++
++With dynamic registration the administrator of the platform pastes **one URL** and everything else (client ID, deployment, URLs, keys) is exchanged automatically.
++
++```toml
++[auth.lti.dynamic_registration]
++mode = "token"
++token = "a-long-random-secret"   # at least 16 characters
++```
++
++Registration URL:
++
++```
++https://video.example.org/~lti/register?token=a-long-random-secret
++```
++
++In **Moodle** (4.1+): _Site administration > Plugins > Activity modules > External tool > Manage tools_ (German: _Website-Administration > Plugins > Aktivitäten > Externes Tool > Tools verwalten_). Paste the URL into the field **Tool URL** and click **Add LTI Advantage**. Review the tool, activate it, done.
++
++In **Canvas**: _Admin > Developer Keys > + Developer Key > LTI Registration_, then paste the URL. (Alternatively use `/~lti/config` with "Paste JSON".)
++
++Remove the `token` or set `mode = "off"` once everything is registered. Registered platforms are stored in the database table `lti_platforms`; manually configured ones are read from the config file.
++
++:::note
++Tobira only accepts a registration if the issuer lives on the same origin as the configuration URL, and all URLs in it use HTTPS.
++:::
++
++
++## Manual configuration (Moodle)
++
++If dynamic registration is not an option, create the tool in Moodle by hand and then tell Tobira about Moodle.
++
++**In Moodle** (_Manage tools > configure a tool manually_):
++
++| Moodle field | Value |
++| --- | --- |
++| Tool name | `Videoportal` |
++| Tool URL | `https://video.example.org/` |
++| LTI version | LTI 1.3 |
++| Public key type | Keyset URL |
++| Public keyset | `https://video.example.org/~lti/jwks` |
++| Initiate login URL | `https://video.example.org/~lti/login` |
++| Redirection URI(s) | `https://video.example.org/~lti/launch` |
++| Custom parameters | `username=$User.username` |
++| Tool configuration usage | Show in activity chooser and as a preconfigured tool |
++| Default launch container | New window (recommended) or Embed |
++| Supports Deep Linking | yes |
++| Content Selection URL | `https://video.example.org/` |
++| IMS LTI Names and Role Provisioning | _Use this service to retrieve members' information_ (only needed for rosters) |
++| Share launcher's name / email | Always |
++
++Save. Moodle now shows a **Tool configuration details** dialog with the values Tobira needs:
++
++```toml
++[[auth.lti.platforms]]
++name           = "Moodle (Universität Beispielstadt)"
++issuer         = "https://moodle.uni-beispielstadt.de"   # "Platform ID"
++client_id      = "xE1abCdEfGh2iJk"                       # "Client ID"
++deployment_id  = "2"                                     # "Deployment ID"
++auth_login_url = "https://moodle.uni-beispielstadt.de/mod/lti/auth.php"
++keyset_url     = "https://moodle.uni-beispielstadt.de/mod/lti/certs.php"
++token_url      = "https://moodle.uni-beispielstadt.de/mod/lti/token.php"   # for NRPS
++```
++
++Restart Tobira, then add an _External tool_ activity to a course, or use the tool in the editor (see below).
++
++:::tip
++`issuer` is compared **verbatim**. No trailing slash unless Moodle sends one. If launches fail with "`iss` does not match", compare with the `Platform ID` shown by Moodle character by character.
++:::
++
++
++## Deep Linking: picking content
++
++When a teacher adds the tool in Moodle (_Add an activity or resource > Videoportal_, or via the editor's tool button), Moodle opens Tobira's **content picker**:
++
++- search by title, filter by videos / series / playlists,
++- tick one or many items (or exactly one if the platform wants a single item),
++- confirm, and Moodle creates one activity per item.
++
++The picker only ever lists what the teacher may read: the search applies the same read ACLs as the rest of Tobira, based on the roles Tobira derived from the launch. Items ticked on one search result page are kept when the teacher searches again.
++
++Each created activity is a normal LTI resource link carrying a custom parameter `tobira=series:<opencast-id>` (or `video:` / `playlist:`). When a student opens the activity, Tobira logs them in and lands directly on `/!s/:<opencast-id>`, `/!v/:<id>` or `/!p/:<id>`.
++
++If a platform only accepts plain links (`accept_types = ["link"]`), Tobira answers with a link instead.
++
++```toml
++[auth.lti.deep_linking]
++max_items = 50        # per selection
++presentation = "window"   # or "iframe", used if the platform allows both
++iframe_height = 600
++```
++
++:::info Who may pick content?
++Only users with a teaching role (Instructor, Teaching Assistant, Content Developer) or a platform administrator can start a Deep Linking selection. A learner who somehow triggers one is turned away.
++:::
++
++
++## Users and roles
++
++### Username
++
++`username_source` decides which claim becomes the Tobira username:
++
++| Value | Claim | Typical platform |
++| --- | --- | --- |
++| `"custom"` (default) | custom parameter named by `username_custom_param` (default `username`) | Moodle |
++| `"preferred-username"` | `preferred_username` | Canvas, Blackboard, ILIAS |
++| `"email"` | `email` | – |
++| `"sub"` | `sub` (opaque, platform-internal) | last resort |
++
++It can be overridden per platform with `username_source` inside `[[auth.lti.platforms]]`.
++If the platform sends a custom parameter that was not substituted (still starts with `$`), the launch is rejected with a hint in the log.
++
++### User mapping
++
++```toml
++[auth.lti]
++user_mapping = "lti"       # default
++# user_mapping = "opencast"
++```
++
++- **`lti`**: the user is built from the launch alone. The user role becomes `ROLE_USER_<USERNAME>`, plus the roles listed below. Simple and does not need Opencast to know the user.
++- **`opencast`**: Tobira asks Opencast for the user (`/info/me.json`, acting as that user with the credentials from `[opencast]`, via `X-RUN-AS-USER`) and combines Opencast's roles with the LTI roles. Use this if teachers already have Opencast roles (uploading, Studio). The user must exist in Opencast, otherwise the launch is rejected. This requires an Opencast that allows impersonation by the sync user.
++
++### LTI roles become Tobira roles
++
++For every LTI role in the launch, Tobira adds a role. The LTI role URNs are normalised, so `…membership#Instructor`, `…membership/Instructor#Instructor` and the institution/system variants all map to the same name.
++
++| LTI role | Tobira role | Extra roles from |
++| --- | --- | --- |
++| Instructor, Teaching Assistant, Content Developer | `ROLE_LTI_INSTRUCTOR`, `ROLE_LTI_TEACHING_ASSISTANT`, `ROLE_LTI_CONTENT_DEVELOPER` | `instructor_extra` |
++| Learner | `ROLE_LTI_LEARNER` | `learner_extra` |
++| Mentor | `ROLE_LTI_MENTOR` | – |
++| Administrator (incl. system and institution administrator) | `ROLE_LTI_ADMINISTRATOR` | `administrator_extra` |
++
++With `course_roles = true` (default), roles for the launching course are added as well. For a Moodle course with ID `4711` a student gets:
++
++```
++ROLE_LTI_LEARNER
++ROLE_LTI_COURSE_4711_LEARNER
++ROLE_LTI_COURSE_4711
++```
++
++Put `ROLE_LTI_COURSE_4711` in the read ACL of a series or event in Opencast, and exactly the people who open Tobira from that course can see it. No group maintenance needed.
++
++```toml
++[auth.lti.roles]
++prefix = "ROLE_LTI_"
++instructor_extra = ["ROLE_UPLOAD"]    # let teachers upload (see auth.roles)
++learner_extra = []
++administrator_extra = []
++course_roles = true
++```
++
++Characters in course IDs that are not `A-Z a-z 0-9 - _` are replaced by `_`.
++
++:::caution
++Anything in `*_extra` is granted to everybody the platform labels that way. Be conservative with `administrator_extra`; platform administrators are not necessarily Tobira administrators.
++:::
++
++
++## Course rosters (NRPS)
++
++If the platform offers Names and Role Provisioning Services and a `token_url` is known (always the case for dynamic registration), Tobira fetches the roster of a course when someone launches from it and the stored one is older than `cache_duration`.
++
++```toml
++[auth.lti.nrps]
++enabled = true
++cache_duration = "10m"
++max_pages = 20
++```
++
++How it works: Tobira requests an access token with the `client_credentials` grant and a signed JWT assertion (RFC 7523), asks for the scope `…/lti-nrps/scope/contextmembership.readonly`, follows `rel="next"` links, and stores members in `lti_members` (user ID, name, email, normalised roles, status). Courses seen in launches are listed in `lti_contexts`.
++A failing or slow roster fetch never blocks a launch (it is limited to 8 seconds and only logged).
++
++In Moodle, enable _IMS LTI Names and Role Provisioning_ for the tool, otherwise the platform will not send the endpoint.
++
++
++## Launching from inside an iframe
++
++If an LMS embeds Tobira in an iframe, browsers usually refuse to store the Tobira session cookie (it is a third-party cookie there). With `iframe_handoff = true` (default), Tobira detects the iframe and shows a short page with a button **"In neuem Tab öffnen" / "Open in new tab"**. The button carries a one-time token (valid two minutes) that logs the user in at top level.
++
++Prefer **New window** as launch container if you can; it avoids this step entirely.
++
++Because the launch itself is a cross-site `POST`, the state cookie of the login is sent with `SameSite=None; Secure`. Some privacy-focused browsers block that. If launches in such browsers fail with "state cookie missing", the only workaround is `require_state_cookie = false` (the one-time `state` in the database still protects against replays, but you lose the login-CSRF protection). Think twice.
++
++
++## Security notes
++
++- Only **RS256** is accepted for platform tokens. `none` and HMAC algorithms are rejected before anything else is looked at.
++- The `state` is single use and expires after 10 minutes. The `nonce` has to match.
++- The redirect target after a launch is restricted to your own origin (`public_url`). Absolute URLs to other hosts, `//host`, backslash tricks and `javascript:` are dropped.
++- Platform key sets are cached for one hour; an unknown `kid` triggers at most one refetch every 30 seconds, so nobody can use random `kid`s to make Tobira hammer your LMS.
++- Deep Linking tickets are signed with the tool key and expire after one hour. They carry the roles of the teacher, but are signed by Tobira, so they cannot be edited in the browser.
++- Dynamic registration is protected by a shared token (compared in constant time) and is off by default.
++- All platform URLs must use HTTPS (`http://localhost` is allowed for development).
++
++
++## Troubleshooting
++
++Set `log.filter` to include `tobira::auth::lti=debug` for details. The page users see is deliberately vague; the reason is always in the log.
++
++| Message in the log | What to check |
++| --- | --- |
++| `login from unknown platform` | `issuer`/`client_id` in the config or database differ from what the platform sends. |
++| `unknown or already used 'state'` | The user took more than 10 minutes, used the back button, or Tobira has several instances with different databases. |
++| `state cookie missing or wrong` | Third-party cookie blocking. Use "New window" as launch container. |
++| `'iss' does not match the registered platform` | Trailing slash or `http` vs `https` in `issuer`. |
++| `'aud' does not contain our client_id` | Wrong `client_id`. |
++| `'deployment_id' is not registered` | Set the correct `deployment_id(s)` or remove them to accept any. |
++| `launch carries no username` | Add the custom parameter `username=$User.username` to the tool in Moodle, or change `username_source`. |
++| `token verification: UnknownKey` | `keyset_url` is wrong, or the platform's key set does not contain RSA signing keys. |
++| `deep linking request without settings` | The platform sent a normal launch to the Content Selection URL. Check the Moodle setting _Supports Deep Linking_. |
++| Moodle shows "Invalid deep linking response" | `tool_key` changed between picking and confirming, or the clock difference between servers is above a few minutes. |
++| `roster refresh ... failed` | `token_url` missing, or the tool in the platform has no NRPS permission. |
++
++
++## Database tables
++
++`lti_platforms` (registered via dynamic registration), `lti_login_state` and `lti_handoff` (short-lived, cleaned up hourly), `lti_contexts` (courses seen) and `lti_members` (rosters).
++Nothing in them is needed for Tobira to function without LTI; they stay empty if LTI is disabled.
++
++
++## Limitations
++
++- Grade passback (Assignment and Grade Services) is not implemented. Tobira does not grade anything.
++- Tobira does not provide LTI Platform (consumer) functionality; it is only a tool.
++- The content picker is a server-rendered page, not part of Tobira's React frontend. It is available in German and English, chosen from the browser's `Accept-Language`.
+diff --git a/docs/docs/setup/config.toml b/docs/docs/setup/config.toml
+index 445c3117..40224e33 100644
+--- a/docs/docs/setup/config.toml
++++ b/docs/docs/setup/config.toml
+@@ -413,6 +413,173 @@
+ #download_expiration_time = "3min"
+ 
+ 
++# LTI 1.3 tool provider (Moodle, Canvas, ILIAS, ...). See documentation.
++[auth.lti]
++# Whether Tobira acts as an LTI 1.3 tool. Requires `auth.source = "tobira-session"`.
++#
++# Default value: false
++#enabled = false
++
++# The public URL of this Tobira, e.g. `https://video.example.org`. It is used to
++# build the absolute URLs that platforms need (launch, login, keyset)
++# and to check redirect targets. Required if LTI is enabled.
++#public_url =
++
++# Path to the PEM file with the RSA private key (PKCS#8 or PKCS#1) used to
++# sign messages to platforms. It must stay the same across restarts and
++# for all Tobira instances, otherwise platforms cannot verify our
++# messages. Without it, a new key is generated at every start (fine for
++# testing, not for production).
++#
++# Generate one with: `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048`.
++#tool_key =
++
++# The name platforms show for this tool.
++#
++# Default value: "Tobira"
++#tool_name = "Tobira"
++
++# A short description platforms may show next to the tool.
++#
++# Default value: "Video portal: pick and watch videos, series and playlists."
++#tool_description = "Video portal: pick and watch videos, series and playlists."
++
++# Platforms that are configured by hand. Platforms that register
++# themselves via dynamic registration are stored in the database.
++#
++# Default value: []
++#platforms = []
++
++# How users are created from launches. `lti` builds the user from the
++# launch alone (works everywhere, no Opencast involved). `opencast` looks
++# the user up in Opencast (acting as that user with the sync credentials)
++# and merges the Opencast roles with the LTI roles.
++#
++# Valid values: "lti", "opencast"
++#
++# Default value: "lti"
++#user_mapping = "lti"
++
++# Which claim carries the username. Can be overridden per platform.
++# Moodle does not send `preferred_username`; use `custom` (default) there
++# and add the custom parameter `username=$User.username` to the tool
++# (dynamic registration does that for you).
++#
++# Valid values: "preferred-username", "custom", "email", "sub"
++#
++# Default value: "custom"
++#username_source = "custom"
++
++# Name of the custom parameter used if `username_source = "custom"`.
++#
++# Default value: "username"
++#username_custom_param = "username"
++
++# If `true` (default), a launch is only accepted if the browser sends back
++# the cookie that was set when the login started. This protects against
++# login CSRF. Turn it off only if you cannot make it work with your platform.
++#
++# Default value: true
++#require_state_cookie = true
++
++# If `true` (default) and a launch happens inside an iframe, the user gets
++# a button to continue in a new tab, because the session cookie cannot be
++# stored inside a cross-site iframe.
++#
++# Default value: true
++#iframe_handoff = true
++
++
++# Role mapping.
++[auth.lti.roles]
++# Prefix of roles that are generated from LTI roles, e.g.
++# `ROLE_LTI_INSTRUCTOR`, `ROLE_LTI_LEARNER`.
++#
++# Default value: "ROLE_LTI_"
++#prefix = "ROLE_LTI_"
++
++# Extra roles for instructors, teaching assistants and content developers.
++#
++# Default value: []
++#instructor_extra = []
++
++# Extra roles for learners.
++#
++# Default value: []
++#learner_extra = []
++
++# Extra roles for platform administrators.
++#
++# Default value: []
++#administrator_extra = []
++
++# Also add roles scoped to the launching course, like
++# `ROLE_LTI_COURSE_<id>_LEARNER` and `ROLE_LTI_COURSE_<id>`. Add these to
++# an event's or series' ACL to give a course access.
++#
++# Default value: true
++#course_roles = true
++
++
++# Names and Role Provisioning Services (course rosters).
++[auth.lti.nrps]
++# Fetch the course roster when a platform offers it. Needs a platform
++# with `token_url` (set automatically by dynamic registration).
++#
++# Default value: true
++#enabled = true
++
++# How long a fetched roster is reused before it is fetched again.
++#
++# Default value: "10m"
++#cache_duration = "10m"
++
++# Safety limit for the number of roster pages fetched per course.
++#
++# Default value: 20
++#max_pages = 20
++
++
++# Deep Linking (picking content in the LMS).
++[auth.lti.deep_linking]
++# Maximum number of items that can be inserted at once.
++#
++# Default value: 50
++#max_items = 50
++
++# Default for how inserted content opens, if the platform allows both.
++#
++# Valid values: "window", "iframe"
++#
++# Default value: "window"
++#presentation = "window"
++
++# Height (px) suggested to the platform for iframe presentation.
++#
++# Default value: 600
++#iframe_height = 600
++
++
++# Dynamic registration.
++[auth.lti.dynamic_registration]
++# `off` or `token`. With `token`, platforms can register by opening
++# `<public_url>/~lti/register?token=<token>` (in Moodle: paste this URL
++# as "Tool URL" under "Register a tool").
++#
++# Valid values: "off", "token"
++#
++# Default value: "off"
++#mode = "off"
++
++# Shared secret protecting `/~lti/register`. Required if `mode = "token"`.
++#token =
++
++# Custom parameters sent to the platform during registration. If unset,
++# `<username_custom_param> = "$User.username"` is sent, which Moodle
++# needs to tell Tobira the login name. Set it to an empty table to send none.
++#custom_parameters =
++
++
+ [auth.roles]
+ # The role giving a user "Tobira admin" status, giving them all
+ # Tobira-related privileges, i.e. everything for which a role can be
