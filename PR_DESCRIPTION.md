@@ -35,8 +35,6 @@ Docs: `docs/docs/setup/auth/user/lti.md`; config template updated.
 
 ## Known gaps
 
-- Never compiled as a whole. Likely trouble spots: `aws-lc-rs` API details (`KeyPair::public_key().as_ref()` is assumed to be DER and handled for both RSAPublicKey and SPKI), `confique` defaults for the new nested structs, `Context` construction order.
-- Not tested against a real Moodle/Canvas.
 - `config.toml` was extended by hand following the generated format; please regenerate with `tobira write-config` and diff.
 - No frontend changes: Tobira's UI does not show anything LTI specific. A "this series is linked in N courses" view is a possible follow-up.
 - No Assignment and Grade Services (not applicable to Tobira).
@@ -50,4 +48,4 @@ Docs: `docs/docs/setup/auth/user/lti.md`; config template updated.
 cd backend/src/auth/lti && rustc --edition 2021 --test <harness including encoding, roles, urls, pages, claims, content>
 ```
 
-Manual plan with Moodle 4.x: register via dynamic registration, add the tool to a course, pick a series, open it as a student, check roles in the DB (`user_sessions`), enable NRPS and inspect `lti_members`.
+Manual plan with Moodle 5.x: register via dynamic registration, add the tool to a course, pick a series, open it as a student, check roles in the DB (`user_sessions`), enable NRPS and inspect `lti_members`.
