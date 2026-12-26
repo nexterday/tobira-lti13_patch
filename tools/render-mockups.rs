@@ -1,4 +1,7 @@
-#[path = "/home/claude/tobira-work/tobira/backend/src/auth/lti/pages.rs"]
+// Writes the pages of the patch as HTML files. Needs a patched checkout of Tobira in the folder "tobira" of this repository:
+//   rustc --edition 2024 tools/render-mockups.rs -o render-mockups && ./render-mockups
+
+#[path = "../tobira/backend/src/auth/lti/pages.rs"]
 mod pages;
 use pages::*;
 

@@ -264,7 +264,7 @@ If the platform offers Names and Role Provisioning Services and a `token_url` is
 ```toml
 [auth.lti.nrps]
 enabled = true
-cache_duration = "10m"
+cache_duration = "10min"
 max_pages = 20
 ```
 
