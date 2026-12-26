@@ -1,5 +1,5 @@
 diff --git a/backend/src/auth/config.rs b/backend/src/auth/config.rs
-index 131259dd..f667652f 100644
+index 131259dd..941e98ad 100644
 --- a/backend/src/auth/config.rs
 +++ b/backend/src/auth/config.rs
 @@ -65,10 +65,16 @@ pub(crate) struct AuthConfig {
@@ -9,7 +9,7 @@ index 131259dd..f667652f 100644
 +
 +    /// LTI 1.3 tool provider (Moodle, Canvas, ILIAS, ...). See documentation.
 +    #[config(nested)]
-+    pub(crate) lti: super::lti::LtiConfig,
++    pub(crate) lti: crate::auth::lti::LtiConfig,
  }
  
  impl AuthConfig {
@@ -253,10 +253,10 @@ index 00000000..d0aaf462
 +}
 diff --git a/backend/src/auth/lti/config.rs b/backend/src/auth/lti/config.rs
 new file mode 100644
-index 00000000..28823669
+index 00000000..7e89c088
 --- /dev/null
 +++ b/backend/src/auth/lti/config.rs
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,316 @@
 +//! Configuration of the LTI 1.3 integration (`[auth.lti]`).
 +
 +use std::{path::PathBuf, time::Duration};
@@ -459,7 +459,7 @@ index 00000000..28823669
 +    pub(crate) enabled: bool,
 +
 +    /// How long a fetched roster is reused before it is fetched again.
-+    #[config(default = "10m", deserialize_with = crate::config::deserialize_duration)]
++    #[config(default = "10min", deserialize_with = crate::config::deserialize_duration)]
 +    pub(crate) cache_duration: Duration,
 +
 +    /// Safety limit for the number of roster pages fetched per course.
@@ -556,6 +556,21 @@ index 00000000..28823669
 +            .as_ref()
 +            .map(|u| u.as_str().trim_end_matches('/').to_string())
 +            .unwrap_or_default()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use confique::Config;
++
++    use super::LtiConfig;
++
++    #[test]
++    fn default_values_can_be_read() {
++        let config = LtiConfig::builder().load().unwrap();
++        assert!(!config.enabled);
++        assert_eq!(config.nrps.cache_duration.as_secs(), 600);
++        config.validate().unwrap();
 +    }
 +}
 diff --git a/backend/src/auth/lti/content.rs b/backend/src/auth/lti/content.rs
@@ -1712,7 +1727,7 @@ index 00000000..02ad66c9
 +}
 diff --git a/backend/src/auth/lti/mod.rs b/backend/src/auth/lti/mod.rs
 new file mode 100644
-index 00000000..c4025e64
+index 00000000..06f6bc1a
 --- /dev/null
 +++ b/backend/src/auth/lti/mod.rs
 @@ -0,0 +1,730 @@
@@ -2121,7 +2136,7 @@ index 00000000..c4025e64
 +}
 +
 +fn check_claims(payload: &Value, platform: &Platform, nonce: &str) -> Result<(), LtiError> {
-+    let s = |v: Option<&Value>| v.and_then(|v| v.as_str());
++    fn s(v: Option<&Value>) -> Option<&str> { v.and_then(|v| v.as_str()) }
 +    let aud = match payload.get("aud") {
 +        Some(Value::String(a)) => vec![a.as_str()],
 +        Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).collect(),
@@ -2448,7 +2463,7 @@ index 00000000..c4025e64
 +
 diff --git a/backend/src/auth/lti/nrps.rs b/backend/src/auth/lti/nrps.rs
 new file mode 100644
-index 00000000..cc21583b
+index 00000000..aae2a4fd
 --- /dev/null
 +++ b/backend/src/auth/lti/nrps.rs
 @@ -0,0 +1,188 @@
@@ -2628,7 +2643,7 @@ index 00000000..cc21583b
 +    let db = ctx.db_pool.get().await?;
 +    let secs = ctx.config.auth.lti.nrps.cache_duration.as_secs_f64();
 +    let row = db.query_opt(
-+        "select roster_fetched is null or extract(epoch from now() - roster_fetched) > $4 \
++        "select roster_fetched is null or extract(epoch from now() - roster_fetched)::float8 > $4 \
 +            from lti_contexts where issuer = $1 and client_id = $2 and context_id = $3",
 +        &[&platform.issuer, &platform.client_id, &context_id, &secs],
 +    ).await?;
@@ -4181,6 +4196,47 @@ index 09a8d0d1..5e6ee3a4 100644
          drop(db);
  
          tokio::time::sleep(RUN_PERIOD).await;
+diff --git a/backend/src/auth/session_id.rs b/backend/src/auth/session_id.rs
+index 69231843..51d09b63 100644
+--- a/backend/src/auth/session_id.rs
++++ b/backend/src/auth/session_id.rs
+@@ -58,6 +58,10 @@ impl SessionId {
+     pub(crate) fn set_cookie(&self, session_duration: Duration) -> Cookie<'_> {
+         Cookie::build((SESSION_COOKIE, base64encode(self.0.expose_secret())))
+ 
++            // The cookie counts for all pages. Without a path, browsers would use
++            // the folder of the address that sets it, e.g. `/~lti`.
++            .path("/")
++
+             // Only send via HTTPS as it contains sensitive information.
+             .secure(true)
+ 
+@@ -88,6 +92,7 @@ impl SessionId {
+     /// from the client's cookie jar.
+     pub(crate) fn unset_cookie() -> Cookie<'static> {
+         Cookie::build((SESSION_COOKIE, ""))
++            .path("/")
+             .max_age(time::Duration::ZERO)
+             .secure(true)
+             .http_only(true)
+@@ -126,3 +131,17 @@ impl fmt::Debug for SessionId {
+         f.pad("SessionId(REDACTED)")
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use std::time::Duration;
++
++    use super::SessionId;
++
++    #[test]
++    fn cookies_count_for_all_pages() {
++        let id = SessionId::new();
++        assert_eq!(id.set_cookie(Duration::from_secs(60)).path(), Some("/"));
++        assert_eq!(SessionId::unset_cookie().path(), Some("/"));
++    }
++}
 diff --git a/backend/src/db/migrations.rs b/backend/src/db/migrations.rs
 index fda049de..87a341f7 100644
 --- a/backend/src/db/migrations.rs
@@ -4333,7 +4389,7 @@ index 0c5e68f6..b60993de 100644
  What to chose? `"tobira-session"` is likely the fastest (in terms of processing time) and easiest to set up, but comes with limitations:
 diff --git a/docs/docs/setup/auth/user/lti.md b/docs/docs/setup/auth/user/lti.md
 new file mode 100644
-index 00000000..e300e11a
+index 00000000..4e0742e5
 --- /dev/null
 +++ b/docs/docs/setup/auth/user/lti.md
 @@ -0,0 +1,326 @@
@@ -4603,7 +4659,7 @@ index 00000000..e300e11a
 +```toml
 +[auth.lti.nrps]
 +enabled = true
-+cache_duration = "10m"
++cache_duration = "10min"
 +max_pages = 20
 +```
 +
@@ -4664,7 +4720,7 @@ index 00000000..e300e11a
 +- Tobira does not provide LTI Platform (consumer) functionality; it is only a tool.
 +- The content picker is a server-rendered page, not part of Tobira's React frontend. It is available in German and English, chosen from the browser's `Accept-Language`.
 diff --git a/docs/docs/setup/config.toml b/docs/docs/setup/config.toml
-index 445c3117..40224e33 100644
+index 445c3117..47c26c0f 100644
 --- a/docs/docs/setup/config.toml
 +++ b/docs/docs/setup/config.toml
 @@ -413,6 +413,173 @@
@@ -4789,8 +4845,8 @@ index 445c3117..40224e33 100644
 +
 +# How long a fetched roster is reused before it is fetched again.
 +#
-+# Default value: "10m"
-+#cache_duration = "10m"
++# Default value: "10min"
++#cache_duration = "10min"
 +
 +# Safety limit for the number of roster pages fetched per course.
 +#

@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  patch:
+    name: Apply, build and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Get Tobira at the commit that the patch belongs to
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: elan-ev/tobira
+          ref: 085f308e20121604d5ae3fbc56096f31cc2c5ab4
+          path: tobira
+          persist-credentials: false
+      - name: Apply the patch
+        run: git -C tobira apply --verbose ../tobira-lti13.patch
+      - name: The guide is the one of the patch
+        run: cmp LTI_DOCS.md tobira/docs/docs/setup/auth/user/lti.md
+      - name: Test
+        working-directory: tobira/backend
+        run: |
+          set -o pipefail
+          cargo test auth:: 2>&1 | tee tests.txt
+          grep -E "test result: ok\. (4[6-9]|[5-9][0-9]) passed" tests.txt
+      - name: Pictures
+        run: rustc --edition 2024 tools/render-mockups.rs -o render-mockups && ./render-mockups

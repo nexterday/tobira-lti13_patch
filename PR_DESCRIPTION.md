@@ -2,7 +2,7 @@
 
 Closes #1697.
 
-> **Heads-up for reviewers:** this was written without being able to run `cargo` (no access to crates.io in the authoring environment). The std-only modules (`encoding`, `roles`, `urls`, `pages`, `claims`, `content`) were compiled and unit tested in isolation (44 tests). The code that touches Tobira types (`mod.rs`, `platform.rs`, `deeplink.rs`, `nrps.rs`, `register.rs`, `keys.rs`, `config.rs`) has **not** been compiled or run. Expect to fix compile errors and to test against a real Moodle before merging. See "Known gaps" below.
+> **State:** compiled and tried against commit 085f308e with a real Moodle 5.3: dynamic registration, picking content, launches by a teacher and by students, course roster, access by course role, refused attacks. Not tried: other platforms, `username_source = "opencast"`, production traffic. Tobira 4.4 has an LTI login of its own, so this needs a new base before it could be merged.
 
 ## What this adds
 
@@ -30,6 +30,7 @@ Docs: `docs/docs/setup/auth/user/lti.md`; config template updated.
 
 - `backend/src/auth/lti/` (new): `mod.rs`, `config.rs`, `keys.rs`, `platform.rs`, `claims.rs`, `content.rs`, `deeplink.rs`, `nrps.rs`, `register.rs`, `roles.rs`, `urls.rs`, `encoding.rs`, `pages.rs`
 - `backend/src/db/migrations/52-lti.sql`, `migrations.rs` (also enables the already present migration 51 entry)
+- `backend/src/auth/session_id.rs`: the session cookie now has the path `/`. Without it, a session that starts at `/~lti` counts only there.
 - wiring: `auth/mod.rs`, `auth/config.rs`, `http/mod.rs`, `http/handlers.rs`
 - docs: `docs/docs/setup/auth/user/lti.md`, `.../user/index.md`, `docs/docs/setup/config.toml`
 
@@ -39,13 +40,12 @@ Docs: `docs/docs/setup/auth/user/lti.md`; config template updated.
 - No frontend changes: Tobira's UI does not show anything LTI specific. A "this series is linked in N courses" view is a possible follow-up.
 - No Assignment and Grade Services (not applicable to Tobira).
 - Some overlap with ongoing auth work (#1834, #1706) is possible; both touch `auth/`.
-- Needs Rust tests for the glue code once it compiles (the pure parts are covered).
+- The glue code between database and requests has no automatic tests. The pure parts and the default configuration are covered (45 tests).
 
 ## Testing
 
 ```
-# isolated (works without the Tobira dependencies)
-cd backend/src/auth/lti && rustc --edition 2021 --test <harness including encoding, roles, urls, pages, claims, content>
+cd backend && cargo test lti && cargo test session_id
 ```
 
-Manual plan with Moodle 5.x: register via dynamic registration, add the tool to a course, pick a series, open it as a student, check roles in the DB (`user_sessions`), enable NRPS and inspect `lti_members`.
+Steps to repeat the trial with Moodle are in `docs/TEST_PLAN.md` of the patch repository.
