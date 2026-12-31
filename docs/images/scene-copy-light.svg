@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 264" role="img" aria-labelledby="t">
+<title id="t">Three steps. Moodle sends a login that is valid once, for ten minutes. Tobira accepts it and signs the student in. When somebody sends a copy of the same login, Tobira refuses it.</title>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace">
+<rect x="2" y="16" width="284" height="242" fill="none" stroke="#8c959f" stroke-width="1.6"/>
+<rect x="16" y="4" width="191" height="24" fill="#ffffff"/>
+<text x="24" y="22" font-size="17" font-weight="700" fill="#1f2328" text-anchor="start" xml:space="preserve">1 a login is sent</text>
+<text x="66.0" y="66" font-size="14" font-weight="400" fill="#59636e" text-anchor="middle" xml:space="preserve">Moodle</text>
+<rect x="18" y="76" width="96" height="100" rx="4" fill="none" stroke="#8c959f" stroke-width="2.4"/>
+<path d="M28 91h56" fill="none" stroke="#8c959f" stroke-width="4"/>
+<rect x="28" y="105" width="9" height="12" fill="#0f766e"/>
+<text x="43" y="116" font-size="14" font-weight="700" fill="#0f766e" text-anchor="start" xml:space="preserve">film 1</text>
+<path d="M120 126H140" fill="none" stroke="#0f766e" stroke-width="3"/>
+<path d="M150 126l-13-8v16z" fill="#0f766e"/>
+<text x="213.0" y="66" font-size="14" font-weight="400" fill="#59636e" text-anchor="middle" xml:space="preserve">Tobira</text>
+<rect x="157" y="76" width="112" height="100" rx="6" fill="none" stroke="#8c959f" stroke-width="2.4"/>
+<text x="213.0" y="120.0" font-size="14" font-weight="700" fill="#1f2328" text-anchor="middle" xml:space="preserve">valid once</text>
+<text x="213.0" y="142.0" font-size="14" font-weight="700" fill="#1f2328" text-anchor="middle" xml:space="preserve">10 minutes</text>
+<text x="20" y="208" font-size="16" font-weight="400" fill="#1f2328" text-anchor="start" xml:space="preserve">Each login is valid once,</text>
+<text x="20" y="231" font-size="16" font-weight="400" fill="#1f2328" text-anchor="start" xml:space="preserve">for ten minutes.</text>
+<path d="M303 147l-12-9v18z" fill="#59636e"/>
+<rect x="308" y="16" width="284" height="242" fill="none" stroke="#8c959f" stroke-width="1.6"/>
+<rect x="322" y="4" width="140" height="24" fill="#ffffff"/>
+<text x="330" y="22" font-size="17" font-weight="700" fill="#1f2328" text-anchor="start" xml:space="preserve">2 it is used</text>
+<text x="372.0" y="66" font-size="14" font-weight="400" fill="#59636e" text-anchor="middle" xml:space="preserve">Moodle</text>
+<rect x="324" y="76" width="96" height="100" rx="4" fill="none" stroke="#8c959f" stroke-width="2.4"/>
+<path d="M334 91h56" fill="none" stroke="#8c959f" stroke-width="4"/>
+<rect x="334" y="105" width="9" height="12" fill="#1f2328"/>
+<text x="349" y="116" font-size="14" font-weight="400" fill="#1f2328" text-anchor="start" xml:space="preserve">film 1</text>
+<path d="M426 126H456" fill="none" stroke="#8c959f" stroke-width="3" stroke-dasharray="5 6"/>
+<text x="519.0" y="66" font-size="14" font-weight="400" fill="#59636e" text-anchor="middle" xml:space="preserve">Tobira</text>
+<rect x="463" y="76" width="112" height="100" rx="6" fill="none" stroke="#8c959f" stroke-width="2.4"/>
+<path d="M506.0 96v34l30-17z" fill="#0f766e"/>
+<path d="M475 160H563" fill="none" stroke="#8c959f" stroke-width="3"/>
+<path d="M475 160h31" fill="none" stroke="#0f766e" stroke-width="3"/>
+<circle cx="506" cy="160" r="5" fill="#0f766e"/>
+<text x="326" y="208" font-size="16" font-weight="400" fill="#1f2328" text-anchor="start" xml:space="preserve">The student is signed in,</text>
+<text x="326" y="231" font-size="16" font-weight="400" fill="#1f2328" text-anchor="start" xml:space="preserve">and the login is used up.</text>
+<path d="M609 147l-12-9v18z" fill="#59636e"/>
+<rect x="614" y="16" width="284" height="242" fill="none" stroke="#8c959f" stroke-width="1.6"/>
+<rect x="628" y="4" width="212" height="24" fill="#ffffff"/>
+<text x="636" y="22" font-size="17" font-weight="700" fill="#1f2328" text-anchor="start" xml:space="preserve">3 a copy is refused</text>
+<text x="678.0" y="66" font-size="14" font-weight="400" fill="#59636e" text-anchor="middle" xml:space="preserve">a copy</text>
+<rect x="630" y="76" width="96" height="100" rx="4" fill="none" stroke="#8c959f" stroke-width="2.4"/>
+<path d="M640 91h56" fill="none" stroke="#8c959f" stroke-width="4"/>
+<path d="M732 126H736.0M758.0 126H762" fill="none" stroke="#b42318" stroke-width="3"/>
+<path d="M740.0 117l14 18m0-18l-14 18" fill="none" stroke="#b42318" stroke-width="3"/>
+<text x="825.0" y="66" font-size="14" font-weight="400" fill="#59636e" text-anchor="middle" xml:space="preserve">Tobira</text>
+<rect x="769" y="76" width="112" height="100" rx="6" fill="none" stroke="#b42318" stroke-width="2.4"/>
+<text x="825.0" y="120.0" font-size="14" font-weight="700" fill="#b42318" text-anchor="middle" xml:space="preserve">did not</text>
+<text x="825.0" y="142.0" font-size="14" font-weight="700" fill="#b42318" text-anchor="middle" xml:space="preserve">work</text>
+<text x="632" y="208" font-size="16" font-weight="400" fill="#1f2328" text-anchor="start" xml:space="preserve">Somebody sends it again.</text>
+<text x="632" y="231" font-size="16" font-weight="400" fill="#1f2328" text-anchor="start" xml:space="preserve">Tobira does not accept it.</text>
+</g>
+</svg>
