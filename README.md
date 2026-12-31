@@ -9,26 +9,17 @@ for linking learning tools.
 **This is an experiment for one fixed version of Tobira.** It does not apply to newer versions. Tobira 4.4 and later can sign people in with
 LTI 1.3 without this patch, so use that if sign-in is all you need.
 
-![Figure 1. Lines added by the patch, to scale: 4,071 in a new folder, 494 of documentation, 78 for the database and 48 in existing code.](docs/images/figure-1.svg)
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/figure-1-dark.svg"><img src="docs/images/figure-1-light.svg" width="100%" alt="Figure 1. Lines added by the patch to Tobira at commit 085f308e, as bars to scale: 4,071 in a new folder, 494 of documentation, 78 for the database and 48 in existing code."></picture>
 
 *Figure 1. Almost all of the patch is new code in a folder of its own. It adds only 48 lines to existing source files.*
 
 ## Functions
 
-| Function | In this patch | In Tobira 4.4 |
-|:--|:--|:--|
-| Sign-in from the course | yes | yes |
-| Pick videos, series and playlists as a teacher | yes | no |
-| Read the list of course members | yes | no |
-| Connect a platform with one address | yes | no |
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/table-functions-dark.svg"><img src="docs/images/table-functions-light.svg" width="100%" alt="Functions of this patch and of Tobira 4.4. Both offer sign-in from the course. Only this patch lets a teacher pick videos, series and playlists, reads the list of course members, and connects a platform with one address."></picture>
 
 ## Design
 
-| Decision | Reason | Cost |
-|:--|:--|:--|
-| No additional libraries | Less to check and update | Only one signature method, RS256 |
-| Simple pages for picking videos | They work inside a course page without cookies | More pages to maintain beside the portal |
-| Each login attempt is valid once, for ten minutes | A copied login is useless | It needs a table in the database |
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/table-design-dark.svg"><img src="docs/images/table-design-light.svg" width="100%" alt="Design decisions. There are no additional libraries, so there is less to check and update; only one signature method, RS256, is supported. Simple pages for picking videos work inside a course page without cookies; there are more pages to maintain beside the portal. Each login attempt is valid once, for ten minutes, so a copied login is useless; it needs a table in the database."></picture>
 
 ## Evidence
 
